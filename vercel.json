@@ -1,5 +1,10 @@
 {
+  "buildCommand": "npx prisma generate && npx prisma db push && npm run build",
   "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    },
     {
       "source": "/(.*)",
       "destination": "/index.html"

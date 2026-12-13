@@ -1,13 +1,6 @@
-import React, { createContext, useContext, useMemo, useState } from "react";
-import { Link, Navigate, Outlet, useLocation, useNavigate, useParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
-import axios from "axios";
-import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from "recharts";
-import { Activity, ArrowRight, Bell, Check, ChevronDown, CircleHelp, Copy, Github, LayoutDashboard, Loader2, LogOut, Menu, MoreHorizontal, Settings, Shield, Sparkles, Trophy, Users, X, Zap } from "lucide-react";
-import { jecrcLeaderboard, me, people } from "../data/mock";
+import React, { useState } from "react";
+import { Link, Navigate, Outlet } from "react-router-dom";
+import { ChevronDown, Github, Loader2, Menu, Bell, X, Zap } from "lucide-react";
 import { api, useAuth, useData } from "../state/auth";
 
 export function useToast() {
@@ -16,16 +9,30 @@ export function useToast() {
     message,
     show: (t: string) => {
       setMessage(t);
-      setTimeout(() => setMessage(""), 2600);
+      setTimeout(() => setMessage(""), 3200);
     },
   };
 }
 
-const guestNav = [["How it works", "/about"], ["Contact", "/contact"]];
-const memberNav = [["Dashboard", "/dashboard"], ["Community", "/community"], ["Rankings", "/leaderboard"], ["Repositories", "/repositories"]];
+const guestNav = [
+  ["How it works", "/about"],
+  ["Contact", "/contact"],
+];
+const memberNav = [
+  ["Dashboard", "/dashboard"],
+  ["Community", "/community"],
+  ["Rankings", "/leaderboard"],
+  ["Repositories", "/repositories"],
+];
+
 function Header() {
-  const { role, user, logout, promote } = useAuth();
+  const { role, user, logout } = useAuth();
   const [open, setOpen] = useState(false);
+  const { data: summary } = useData(["summary-header", user?.id], async () => {
+    if (!user) return null;
+    return api.summary();
+  });
+
   return (
     <header className="topbar">
       <Link to="/" className="brand">
@@ -36,7 +43,7 @@ function Header() {
       </Link>
       <nav className={role === "guest" ? "guest-nav" : "member-nav"}>
         {(role === "guest" ? guestNav : memberNav).map(([t, p]) => (
-          <Link key={p} to={p}>
+          <Link key={p} to={p} onClick={() => setOpen(false)}>
             {t}
           </Link>
         ))}
@@ -48,44 +55,50 @@ function Header() {
           </Link>
         ) : (
           <>
-            <Link to="/notifications" className="icon-button">
+            <Link to="/notifications" className="icon-button" aria-label="Notifications">
               <Bell size={18} />
-              <i />
+              {(summary?.unreadNotifications ?? 0) > 0 && <i />}
             </Link>
             <button className="profile-chip" onClick={() => setOpen(!open)}>
-              <img src={user!.avatarUrl} />
-              <span>{user!.username}</span>
+              <img src={user!.avatarUrl} alt={user!.username} />
+              <span>@{user!.username}</span>
               <ChevronDown size={15} />
             </button>
             {open && (
-              <div className="profile-menu">
+              <div className="profile-menu" onClick={() => setOpen(false)}>
                 <Link to="/dashboard">Dashboard</Link>
-                <Link to="/repositories">GitHub workspace</Link>
+                <Link to="/repositories">GitHub repositories</Link>
+                <Link to="/universities">Communities</Link>
                 <Link to="/achievements">Achievements</Link>
                 <Link to="/profile">Your profile</Link>
                 <Link to="/settings">Settings</Link>
-                {role === "developer" && (
-                  <button onClick={promote}>Preview admin</button>
-                )}
+                {role === "admin" && <Link to="/admin">Admin console</Link>}
                 <button onClick={logout}>Log out</button>
               </div>
             )}
           </>
         )}
       </div>
-      <button className="mobile-menu" onClick={() => setOpen(!open)}>
+      <button className="mobile-menu" onClick={() => setOpen(!open)} aria-label="Toggle menu">
         {open ? <X /> : <Menu />}
       </button>
     </header>
   );
 }
+
 export function Protected({ admin = false }: { admin?: boolean }) {
   const { role, loading } = useAuth();
-  if (loading) return <section className="auth-page"><Loader2 className="spin big" /></section>;
+  if (loading)
+    return (
+      <section className="auth-page">
+        <Loader2 className="spin big" />
+      </section>
+    );
   if (role === "guest") return <Navigate to="/login" replace />;
   if (admin && role !== "admin") return <Navigate to="/dashboard" replace />;
   return <Outlet />;
 }
+
 export function Layout() {
   return (
     <>
@@ -96,18 +109,27 @@ export function Layout() {
     </>
   );
 }
+
 export function Pill({ children }: { children: React.ReactNode }) {
   return <span className="pill">{children}</span>;
 }
+
 export function Skeleton() {
   return <div className="skeleton" />;
 }
-export function Heatmap() {
-  const cells = Array.from({ length: 84 }, (_, i) => (i * 13 + i * i) % 5);
+
+export function Heatmap({
+  cells,
+  totalCount,
+}: {
+  cells?: number[];
+  totalCount?: number;
+}) {
+  const grid = cells && cells.length === 84 ? cells : Array.from({ length: 84 }, () => 0);
   return (
     <div className="heatmap">
       <div className="heatmap-meta">
-        <span>Contribution activity</span>
+        <span>External contribution activity</span>
         <span>
           Less <b className="h0" />
           <b className="h1" />
@@ -117,58 +139,65 @@ export function Heatmap() {
         </span>
       </div>
       <div className="heatmap-grid">
-        {cells.map((n, i) => (
+        {grid.map((n, i) => (
           <i key={i} className={"h" + n} />
         ))}
       </div>
-      <small>824 contributions in the last year</small>
+      <small>{totalCount ?? 0} external contributions synced</small>
     </div>
   );
 }
+
 export function Leaderboard({ compact = false }: { compact?: boolean }) {
-  const { data, isLoading, isError, refetch } = useData(
-    "leaderboard",
-    api.leaderboard,
-  );
   const { user } = useAuth();
-  const [scope, setScope] = useState("Global");
-  const [period, setPeriod] = useState("All-time");
+  const [scope, setScope] = useState<"Global" | "My Community">("Global");
   const [query, setQuery] = useState("");
-  let rows = (data || []).filter((p) =>
-    p.username.includes(query.toLowerCase()),
+  const [pageNum, setPageNum] = useState(1);
+
+  const apiScope = scope === "My Community" && user?.communityId ? "community" : "global";
+  const { data, isLoading, isError, refetch } = useData(
+    ["leaderboard", apiScope, user?.communityId, query, pageNum],
+    () =>
+      api.leaderboard({
+        scope: apiScope,
+        communityId: user?.communityId,
+        search: query,
+        page: pageNum,
+      }),
   );
-  if (scope === "My College" || scope === "My Community")
-    rows = jecrcLeaderboard
-      .map((member) => ({ rank: member.rank, userId: member.username, username: member.username, avatarUrl: member.avatarUrl, communityName: "JECRC University", score: member.score }))
-      .filter((p) => p.username.includes(query.toLowerCase()));
+
+  const rows = data?.entries || [];
+  const total = data?.total || 0;
+  const totalPages = Math.max(1, Math.ceil(total / 20));
+
   return (
     <section className={compact ? "leaderboard-card" : "page-content"}>
       {!compact && (
         <>
-          <div className="eyebrow">{scope === "Global" ? "Global leaderboard" : "JECRC University leaderboard"}</div>
+          <div className="eyebrow">
+            {scope === "Global"
+              ? "Global leaderboard"
+              : `${user?.communityName || "Community"} leaderboard`}
+          </div>
           <div className="page-heading">
             <div>
               <h1>Find your place in the league.</h1>
-              <p>{scope === "Global" ? `${period} rankings for builders making open source better.` : `${period} JECRC-only standings — separate from global rankings.`}</p>
+              <p>
+                {scope === "Global"
+                  ? "Live rankings across every developer connected to GitHub League."
+                  : `Rankings filtered to ${user?.communityName || "your community"}.`}
+              </p>
             </div>
           </div>
           <div className="filter-bar">
             <div className="segmented">
-              {["Global", "My College", "My Community"].map((x) => (
+              {(["Global", "My Community"] as const).map((x) => (
                 <button
                   className={scope === x ? "active" : ""}
-                  onClick={() => setScope(x)}
-                  key={x}
-                >
-                  {x}
-                </button>
-              ))}
-            </div>
-            <div className="segmented subtle">
-              {["This week", "This month", "All-time"].map((x) => (
-                <button
-                  className={period === x ? "active" : ""}
-                  onClick={() => setPeriod(x)}
+                  onClick={() => {
+                    setScope(x);
+                    setPageNum(1);
+                  }}
                   key={x}
                 >
                   {x}
@@ -176,15 +205,18 @@ export function Leaderboard({ compact = false }: { compact?: boolean }) {
               ))}
             </div>
             <input
-              placeholder="Search developers"
+              placeholder="Search developers by GitHub username"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPageNum(1);
+              }}
             />
           </div>
         </>
       )}
       <div className="board-head">
-        <span>{scope === "Global" ? "Rank" : "JECRC rank"}</span>
+        <span>Rank</span>
         <span>Developer</span>
         <span>Community</span>
         <span>Score</span>
@@ -209,24 +241,32 @@ export function Leaderboard({ compact = false }: { compact?: boolean }) {
           >
             <strong className={row.rank < 4 ? "medal" : ""}>{row.rank}</strong>
             <span className="identity">
-              <img src={row.avatarUrl} />
+              <img src={row.avatarUrl} alt={row.username} />
               <b>@{row.username}</b>
-              {row.rank === 1 && <Pill>Top 1%</Pill>}
+              {row.rank === 1 && <Pill>Leader</Pill>}
             </span>
-            <span className="community">{row.communityName}</span>
+            <span className="community">{row.communityName || "Independent"}</span>
             <span className="score">
               {row.score.toLocaleString()} <Zap size={14} />
             </span>
           </Link>
         ))
       ) : (
-        <div className="empty-state">No developers match those filters.</div>
+        <div className="empty-state">
+          No developers match those filters yet. Sync your GitHub account to appear here!
+        </div>
       )}
       {!compact && (
         <div className="pagination">
-          <button>← Previous</button>
-          <span>Page 1 of 12</span>
-          <button>Next →</button>
+          <button disabled={pageNum <= 1} onClick={() => setPageNum((p) => p - 1)}>
+            ← Previous
+          </button>
+          <span>
+            Page {pageNum} of {totalPages}
+          </span>
+          <button disabled={pageNum >= totalPages} onClick={() => setPageNum((p) => p + 1)}>
+            Next →
+          </button>
         </div>
       )}
     </section>

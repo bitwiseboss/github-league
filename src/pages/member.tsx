@@ -1,93 +1,95 @@
-import React, { createContext, useContext, useMemo, useState } from "react";
-import { Link, Navigate, Outlet, useLocation, useNavigate, useParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { useForm } from "react-hook-form";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { z } from "zod";
-import axios from "axios";
+import React, { useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from "recharts";
-import { Activity, ArrowRight, Bell, Check, ChevronDown, CircleHelp, Copy, Github, LayoutDashboard, Loader2, LogOut, Menu, MoreHorizontal, Settings, Shield, Sparkles, Trophy, Users, X, Zap } from "lucide-react";
-import { contributions, me, trend } from "../data/mock";
-import { api, useAuth, useData } from "../state/auth";
+import { Activity, ArrowRight, Bell, Check, CircleHelp, Copy, Loader2 } from "lucide-react";
+import { api, useAuth, useData, type User } from "../state/auth";
 import { Heatmap, Pill, Skeleton, useToast } from "../components/ui";
 
 export function Dashboard() {
-  const { data: items, isLoading } = useData("contribs", api.contributions);
-  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const { user, refreshUser } = useAuth();
+  const { data: items = [], isLoading: itemsLoading } = useData("contribs", api.contributions);
+  const { data: summary, isLoading: summaryLoading } = useData("summary", api.summary);
   const toast = useToast();
   const [syncing, setSyncing] = useState(false);
+
+  const handleSync = () => {
+    setSyncing(true);
+    api
+      .sync()
+      .then(async (res) => {
+        await Promise.all([
+          refreshUser(),
+          queryClient.invalidateQueries({ queryKey: ["contribs"] }),
+          queryClient.invalidateQueries({ queryKey: ["summary"] }),
+          queryClient.invalidateQueries({ queryKey: ["leaderboard"] }),
+          queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+        ]);
+        toast.show(`Synced ${res.syncedCount} external contributions (${res.score} pts)`);
+      })
+      .catch(() => toast.show("Couldn’t sync GitHub right now. Please try again in a moment."))
+      .finally(() => setSyncing(false));
+  };
+
+  const lastSyncedLabel = summary?.lastSyncedAt
+    ? new Date(summary.lastSyncedAt).toLocaleString()
+    : "Not synced yet";
+
   return (
     <section className="page-content dashboard">
       <div className="page-heading">
         <div>
-          <Pill>WELCOME BACK, {user?.displayName?.toUpperCase() || "DEVELOPER"}</Pill>
+          <Pill>WELCOME BACK, {user?.displayName?.toUpperCase() || user?.username?.toUpperCase()}</Pill>
           <h1>Keep the momentum going.</h1>
-          <p>Your open-source work is already making waves.</p>
+          <p>
+            Connected as <b>@{user?.username}</b>
+            {user?.communityName ? ` · ${user.communityName}` : ""}.
+          </p>
         </div>
-        <button
-          className="button dark"
-          disabled={syncing}
-          onClick={() => {
-            setSyncing(true);
-            api.sync()
-              .then(() => toast.show("GitHub sync started — refresh in a moment for new activity"))
-              .catch(() => toast.show("Couldn’t start GitHub sync. Please try again."))
-              .finally(() => setSyncing(false));
-          }}
-        >
+        <button className="button dark" disabled={syncing} onClick={handleSync}>
           {syncing ? <Loader2 className="spin" /> : <Activity size={17} />}{" "}
           {syncing ? "Syncing GitHub…" : "Sync now"}
         </button>
       </div>
       <div className="stat-grid">
         {[
-          ["Total score", "2,840", "↑ 12%"],
-          ["Current rank", "#12", "↑ 4 spots"],
-          ["This week's points", "+380", "Best week yet"],
-          ["GitHub sync", "Up to date", "2 min ago"],
+          ["Total score", (summary?.score ?? user?.score ?? 0).toLocaleString(), "External open-source pts"],
+          ["Current rank", `#${summary?.rank ?? user?.rank ?? 1}`, "Global standing"],
+          ["This week's points", `+${summary?.weeklyPoints ?? 0}`, "Last 7 days"],
+          ["GitHub sync", summary?.lastSyncedAt ? "Synced" : "Pending", lastSyncedLabel],
         ].map(([label, value, meta], i) => (
           <article key={label} className="stat">
             <span>{label}</span>
-            <strong>{value}</strong>
-            <small className={i < 2 ? "positive" : ""}>{meta}</small>
+            <strong>{summaryLoading ? "—" : value}</strong>
+            <small className={i < 3 ? "positive" : ""}>{meta}</small>
           </article>
         ))}
       </div>
       <div className="dash-grid">
         <article className="panel heat">
-          <Heatmap />
+          <Heatmap cells={summary?.heatmap} totalCount={summary?.totalContributions ?? 0} />
         </article>
         <article className="panel">
           <div className="panel-title">
             <div>
               <span>Score growth</span>
-              <h3>+1,300 pts this quarter</h3>
+              <h3>{summary?.score ?? 0} total pts</h3>
             </div>
-            <Pill>+45.8%</Pill>
+            <Pill>{summary?.mergedPrs ?? 0} merged PRs</Pill>
           </div>
           <div className="chart">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={trend}>
+              <AreaChart data={summary?.trend || []}>
                 <defs>
                   <linearGradient id="score" x1="0" x2="0" y1="0" y2="1">
                     <stop offset="0%" stopColor="#1D9A6C" stopOpacity=".35" />
                     <stop offset="100%" stopColor="#1D9A6C" stopOpacity="0" />
                   </linearGradient>
                 </defs>
-                <XAxis
-                  dataKey="week"
-                  tickLine={false}
-                  axisLine={false}
-                  tick={{ fontSize: 10, fill: "#98A2B3" }}
-                />
+                <XAxis dataKey="week" tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: "#98A2B3" }} />
                 <Tooltip />
-                <Area
-                  type="monotone"
-                  dataKey="score"
-                  stroke="#1D9A6C"
-                  strokeWidth={3}
-                  fill="url(#score)"
-                />
+                <Area type="monotone" dataKey="score" stroke="#1D9A6C" strokeWidth={3} fill="url(#score)" />
               </AreaChart>
             </ResponsiveContainer>
           </div>
@@ -97,17 +99,17 @@ export function Dashboard() {
         <div className="panel-title">
           <div>
             <span>Recent activity</span>
-            <h3>Your latest impact</h3>
+            <h3>Your latest external impact</h3>
           </div>
           <Link to="/contributions">
             View all <ArrowRight size={14} />
           </Link>
         </div>
-        {isLoading ? (
+        {itemsLoading ? (
           <Skeleton />
-        ) : (
-          items?.slice(0, 4).map((c) => (
-            <div className="activity-row" key={c.id}>
+        ) : items.length ? (
+          items.slice(0, 5).map((c) => (
+            <a href={c.repoUrl} target="_blank" rel="noreferrer" className="activity-row" key={c.id}>
               <span className={"type " + c.type}>
                 {c.type === "PR" ? "↗" : c.type === "ISSUE" ? "!" : "✓"}
               </span>
@@ -118,8 +120,12 @@ export function Dashboard() {
                 </small>
               </div>
               <strong>+{c.points}</strong>
-            </div>
+            </a>
           ))
+        ) : (
+          <div className="empty-state">
+            No external PRs, issues, or reviews synced yet. Click <b>Sync now</b> above to scan your public GitHub activity (contributions to repositories owned by other users/orgs earn points).
+          </div>
         )}
       </article>
       {toast.message && (
@@ -130,13 +136,9 @@ export function Dashboard() {
     </section>
   );
 }
+
 export function Contributions() {
-  const {
-    data = [],
-    isLoading,
-    isError,
-    refetch,
-  } = useData("contribs", api.contributions);
+  const { data = [], isLoading, isError, refetch } = useData("contribs", api.contributions);
   const [type, setType] = useState("ALL");
   const [status, setStatus] = useState("ALL");
   const [repo, setRepo] = useState("ALL");
@@ -161,14 +163,15 @@ export function Contributions() {
           ? a.createdAt.localeCompare(b.createdAt)
           : b.createdAt.localeCompare(a.createdAt),
     );
-  const visible = filtered.slice(page * 5, page * 5 + 5);
+  const visible = filtered.slice(page * 10, page * 10 + 10);
+
   return (
     <section className="page-content">
       <div className="page-heading">
         <div>
           <Pill>CONTRIBUTIONS</Pill>
           <h1>Your contribution history.</h1>
-          <p>Every piece of open-source work, in one place.</p>
+          <p>External pull requests, issues, and reviews synced from your GitHub account.</p>
         </div>
       </div>
       <div className="filter-bar table-filters">
@@ -202,11 +205,7 @@ export function Contributions() {
             <option key={x}>{x}</option>
           ))}
         </select>
-        <input
-          type="date"
-          value={from}
-          onChange={(e) => setFrom(e.target.value)}
-        />
+        <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
         <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
         <select value={sort} onChange={(e) => setSort(e.target.value)}>
           <option value="newest">Newest first</option>
@@ -226,18 +225,11 @@ export function Contributions() {
           <Skeleton />
         ) : isError ? (
           <div className="empty-state">
-            Couldn’t load contributions.{" "}
-            <button onClick={() => refetch()}>Try again</button>
+            Couldn’t load contributions. <button onClick={() => refetch()}>Try again</button>
           </div>
         ) : visible.length ? (
           visible.map((c) => (
-            <a
-              href={c.repoUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="table-row"
-              key={c.id}
-            >
+            <a href={c.repoUrl} target="_blank" rel="noreferrer" className="table-row" key={c.id}>
               <span>
                 <b>{c.title}</b>
                 <small>{c.repoName}</small>
@@ -245,78 +237,83 @@ export function Contributions() {
               <span>
                 <Pill>{c.type}</Pill>
               </span>
-              <span className={"status " + c.status}>
-                {c.status.toLowerCase()}
-              </span>
+              <span className={"status " + c.status}>{c.status.toLowerCase()}</span>
               <span>{c.createdAt}</span>
               <strong>+{c.points}</strong>
             </a>
           ))
         ) : (
-          <div className="empty-state">
-            No contributions match these filters.
-          </div>
+          <div className="empty-state">No contributions match these filters.</div>
         )}
       </div>
       <div className="pagination">
         <button disabled={!page} onClick={() => setPage(page - 1)}>
           ← Previous
         </button>
-        <span>
-          {filtered.length
-            ? `Page ${page + 1} of ${Math.ceil(filtered.length / 5)}`
-            : "No results"}
-        </span>
-        <button
-          disabled={(page + 1) * 5 >= filtered.length}
-          onClick={() => setPage(page + 1)}
-        >
+        <span>{filtered.length ? `Page ${page + 1} of ${Math.ceil(filtered.length / 10)}` : "No results"}</span>
+        <button disabled={(page + 1) * 10 >= filtered.length} onClick={() => setPage(page + 1)}>
           Next →
         </button>
       </div>
     </section>
   );
 }
+
 export function Profile({ editable = false }: { editable?: boolean }) {
   const { username } = useParams();
-  const target = username || me.username;
-  const { data: user, isLoading } = useData("profile-" + target, () =>
-    api.profile(target),
-  );
+  const { user: currentUser, refreshUser } = useAuth();
+  const queryClient = useQueryClient();
+  const target = username || currentUser?.username || "";
+  const { data: user, isLoading, isError } = useData(["profile", target], () => api.profile(target));
   const toast = useToast();
   const [editing, setEditing] = useState(false);
-  if (isLoading || !user)
+
+  if (isLoading)
     return (
       <section className="page-content">
         <Skeleton />
       </section>
     );
+
+  if (isError || !user)
+    return (
+      <section className="page-content">
+        <div className="empty-state">Developer profile not found or set to private.</div>
+      </section>
+    );
+
+  const badges: string[] = [];
+  if ((user.mergedPrs ?? 0) >= 1) badges.push("First merge");
+  if ((user.totalContributions ?? 0) >= 5) badges.push("Active builder");
+  if (user.score >= 50) badges.push("50+ league pts");
+  if (user.communityName) badges.push("Community member");
+  if (badges.length === 0) badges.push("Joined GitHub League");
+
   return (
     <section className="page-content profile">
       <div className="profile-cover" />
       <div className="profile-header">
-        <img src={user.avatarUrl} />
+        <img src={user.avatarUrl} alt={user.username} />
         <div>
-          <Pill>{user.communityName}</Pill>
+          <Pill>{user.communityName || "Independent"}</Pill>
           <h1>{user.displayName}</h1>
           <p>
             @{user.username} ·{" "}
-            <a href={user.githubUrl}>github.com/{user.username}</a>
+            <a href={user.githubUrl} target="_blank" rel="noreferrer">
+              github.com/{user.username}
+            </a>
           </p>
         </div>
         <div className="profile-actions">
           {editable && (
-            <button
-              className="button ghost"
-              onClick={() => setEditing(!editing)}
-            >
+            <button className="button ghost" onClick={() => setEditing(!editing)}>
               {editing ? "Cancel" : "Edit profile"}
             </button>
           )}
           <button
             className="button dark"
             onClick={() => {
-              navigator.clipboard?.writeText(location.href);
+              navigator.clipboard?.writeText(window.location.origin + "/u/" + user.username);
               toast.show("Shareable link copied");
             }}
           >
@@ -326,23 +323,27 @@ export function Profile({ editable = false }: { editable?: boolean }) {
       </div>
       {editing ? (
         <ProfileEditor
-          done={() => {
+          user={user}
+          done={async () => {
             setEditing(false);
+            await Promise.all([
+              refreshUser(),
+              queryClient.invalidateQueries({ queryKey: ["profile", target] }),
+            ]);
             toast.show("Profile updated");
           }}
         />
       ) : (
         <>
           <p className="bio">
-            {user.bio ||
-              "An open-source developer making software better, one useful contribution at a time."}
+            {user.bio || "Open-source developer connected to GitHub League."}
           </p>
           <div className="stat-grid profile-stats">
             {[
               ["Current rank", "#" + user.rank],
               ["Total score", user.score.toLocaleString()],
-              ["Merged PRs", "84"],
-              ["Current streak", "12 days"],
+              ["Merged PRs", String(user.mergedPrs ?? 0)],
+              ["Synced items", String(user.totalContributions ?? 0)],
             ].map(([a, b]) => (
               <article className="stat" key={a}>
                 <span>{a}</span>
@@ -352,14 +353,14 @@ export function Profile({ editable = false }: { editable?: boolean }) {
           </div>
           <div className="dash-grid">
             <article className="panel heat">
-              <Heatmap />
+              <Heatmap cells={user.heatmap} totalCount={user.totalContributions ?? 0} />
             </article>
             <article className="panel badges">
               <span>Achievements</span>
               <div>
-                <Pill>First merge</Pill>
-                <Pill>Top 5%</Pill>
-                <Pill>Review champion</Pill>
+                {badges.map((b) => (
+                  <Pill key={b}>{b}</Pill>
+                ))}
               </div>
             </article>
           </div>
@@ -373,104 +374,118 @@ export function Profile({ editable = false }: { editable?: boolean }) {
     </section>
   );
 }
-export function ProfileEditor({ done }: { done: () => void }) {
+
+export function ProfileEditor({ user, done }: { user: User; done: () => void | Promise<void> }) {
+  const [displayName, setDisplayName] = useState(user.displayName);
+  const [bio, setBio] = useState(user.bio || "");
+  const [avatarUrl, setAvatarUrl] = useState(user.avatarUrl);
+  const [isPublic, setIsPublic] = useState(user.visibility === "public");
+  const [saving, setSaving] = useState(false);
+
   return (
     <form
       className="form-card edit-form"
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        done();
+        setSaving(true);
+        try {
+          await api.updateProfile({
+            displayName: displayName.trim(),
+            bio: bio.trim(),
+            avatarUrl: avatarUrl.trim(),
+            visibility: isPublic ? "public" : "private",
+          });
+          await done();
+        } finally {
+          setSaving(false);
+        }
       }}
     >
       <label>
         Display name
-        <input defaultValue={me.displayName} />
+        <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
       </label>
       <label>
         Bio
-        <textarea defaultValue={me.bio} />
+        <textarea value={bio} onChange={(e) => setBio(e.target.value)} />
       </label>
       <label>
         Avatar URL
-        <input defaultValue={me.avatarUrl} />
+        <input value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} />
       </label>
       <label className="switch-label">
-        Public profile <input type="checkbox" defaultChecked />
+        Public profile{" "}
+        <input type="checkbox" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} />
         <i />
       </label>
-      <button className="button dark">Save profile</button>
+      <button className="button dark" disabled={saving}>
+        {saving ? "Saving…" : "Save profile"}
+      </button>
     </form>
   );
 }
+
 export function SettingsPage() {
+  const { user, refreshUser, logout } = useAuth();
+  const nav = useNavigate();
   const toast = useToast();
   const [modal, setModal] = useState("");
+  const [isPublic, setIsPublic] = useState(user?.visibility !== "private");
+
   return (
     <section className="page-content narrow">
       <Pill>SETTINGS</Pill>
       <h1>Account settings.</h1>
       <div className="settings-card">
-        <h3>Connected account</h3>
+        <h3>Connected GitHub account</h3>
         <div className="connected">
-          <img src={me.avatarUrl} />
+          <img src={user?.avatarUrl} alt={user?.username} />
           <span>
-            <b>@dhruv-dev</b>
-            <small>Connected via GitHub</small>
+            <b>@{user?.username}</b>
+            <small>
+              Connected via GitHub OAuth · {user?.communityName || "No community selected"}
+            </small>
           </span>
-          <button
-            className="button ghost"
-            onClick={() => setModal("disconnect")}
-          >
-            Disconnect
-          </button>
+          <Link className="button ghost" to="/onboarding">
+            Change community
+          </Link>
         </div>
       </div>
       <div className="settings-card">
-        <h3>Notifications</h3>
-        {["Rank changes", "PR merged", "Weekly summary email"].map((x, i) => (
-          <label className="switch-label" key={x}>
-            {x}
-            <input type="checkbox" defaultChecked={i !== 2} />
-            <i />
-          </label>
-        ))}
+        <h3>Privacy</h3>
+        <label className="switch-label">
+          Show my profile on public leaderboards
+          <input type="checkbox" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} />
+          <i />
+        </label>
       </div>
       <div className="settings-card danger">
         <h3>Danger zone</h3>
-        <p>
-          Deleting your account permanently removes your profile and
-          contribution history.
-        </p>
-        <button
-          className="button danger-btn"
-          onClick={() => setModal("delete")}
-        >
+        <p>Deleting your account permanently removes your profile and synced history from GitHub League.</p>
+        <button className="button danger-btn" onClick={() => setModal("delete")}>
           Delete account
         </button>
       </div>
       <button
         className="button dark"
-        onClick={() => toast.show("Preferences saved")}
+        onClick={async () => {
+          await api.updateProfile({ visibility: isPublic ? "public" : "private" });
+          await refreshUser();
+          toast.show("Preferences saved");
+        }}
       >
         Save preferences
       </button>
       {modal && (
         <Modal
-          text={
-            modal === "delete"
-              ? "Delete your account? This cannot be undone."
-              : "Disconnect GitHub? Your tracking will pause."
-          }
-          requireText={modal === "delete" ? me.username : undefined}
+          text="Delete your account? This cannot be undone."
+          requireText={user?.username}
           close={() => setModal("")}
-          confirm={() => {
-            const action = modal;
+          confirm={async () => {
             setModal("");
-            toast.show(
-              action === "delete"
-                ? "Deletion requested"
-                : "GitHub disconnected",
-            );
+            await api.deleteAccount();
+            await logout();
+            nav("/", { replace: true });
           }}
         />
       )}
@@ -482,27 +497,27 @@ export function SettingsPage() {
     </section>
   );
 }
+
 export function Notifications() {
-  const [notes, setNotes] = useState([
-    {
-      id: "1",
-      text: "You moved up 4 spots on the IIT Delhi leaderboard.",
-      time: "2 hours ago",
-      read: false,
-    },
-    {
-      id: "2",
-      text: "Your pull request in vercel/next.js was merged. +30 points!",
-      time: "Yesterday",
-      read: false,
-    },
-    {
-      id: "3",
-      text: "Your weekly contribution digest is ready.",
-      time: "3 days ago",
-      read: true,
-    },
-  ]);
+  const queryClient = useQueryClient();
+  const { data: notes = [], isLoading } = useData("notifications", api.notifications);
+
+  const markOne = async (id: string) => {
+    await api.markNotificationRead(id);
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+      queryClient.invalidateQueries({ queryKey: ["summary-header"] }),
+    ]);
+  };
+
+  const markAll = async () => {
+    await api.markAllNotificationsRead();
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+      queryClient.invalidateQueries({ queryKey: ["summary-header"] }),
+    ]);
+  };
+
   return (
     <section className="page-content narrow">
       <div className="page-heading">
@@ -510,36 +525,36 @@ export function Notifications() {
           <Pill>NOTIFICATIONS</Pill>
           <h1>Stay in the loop.</h1>
         </div>
-        <button
-          className="button ghost"
-          onClick={() => setNotes(notes.map((n) => ({ ...n, read: true })))}
-        >
+        <button className="button ghost" onClick={markAll} disabled={!notes.some((n) => !n.isRead)}>
           Mark all read
         </button>
       </div>
-      <div className="notifications">
-        {notes.map((n) => (
-          <button
-            className={!n.read ? "unread" : ""}
-            onClick={() =>
-              setNotes(
-                notes.map((x) => (x.id === n.id ? { ...x, read: true } : x)),
-              )
-            }
-            key={n.id}
-          >
-            <Bell />
-            <span>
-              {n.text}
-              <small>{n.time}</small>
-            </span>
-            {!n.read && <i />}
-          </button>
-        ))}
-      </div>
+      {isLoading ? (
+        <Skeleton />
+      ) : notes.length ? (
+        <div className="notifications">
+          {notes.map((n) => (
+            <button
+              className={!n.isRead ? "unread" : ""}
+              onClick={() => !n.isRead && markOne(n.id)}
+              key={n.id}
+            >
+              <Bell />
+              <span>
+                {n.message}
+                <small>{new Date(n.createdAt).toLocaleString()}</small>
+              </span>
+              {!n.isRead && <i />}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="empty-state">No notifications yet.</div>
+      )}
     </section>
   );
 }
+
 export function Modal({
   text,
   close,
@@ -560,22 +575,14 @@ export function Modal({
         {requireText && (
           <label>
             Type <b>{requireText}</b> to confirm
-            <input
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              autoFocus
-            />
+            <input value={value} onChange={(e) => setValue(e.target.value)} autoFocus />
           </label>
         )}
         <div>
           <button className="button ghost" onClick={close}>
             Cancel
           </button>
-          <button
-            className="button dark"
-            disabled={!!requireText && value !== requireText}
-            onClick={confirm}
-          >
+          <button className="button dark" disabled={!!requireText && value !== requireText} onClick={confirm}>
             Confirm
           </button>
         </div>

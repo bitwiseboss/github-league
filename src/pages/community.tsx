@@ -1,15 +1,139 @@
 import React, { useState } from "react";
-import { Hash, Heart, Image, Send, Users } from "lucide-react";
+import { Link } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import { Hash, Heart, Send, Users } from "lucide-react";
+import { api, useAuth, useData } from "../state/auth";
 import { Pill } from "../components/ui";
-type Message = { id:number; name:string; handle:string; avatar:string; time:string; text:string; reactions?:number };
-const initial:Message[]=[
- {id:1,name:"Akshat Sharma",handle:"akshat-dev",avatar:"https://i.pravatar.cc/100?img=13",time:"10:24 AM",text:"Hey everyone! I’m looking for two people for the open-source sprint this weekend. React or Node experience would be great 🙌",reactions:8},
- {id:2,name:"Priya Sharma",handle:"priya-oss",avatar:"https://i.pravatar.cc/100?img=45",time:"10:31 AM",text:"I’m in! I can handle the API and project documentation. Which repositories are you considering?",reactions:3},
- {id:3,name:"Kabir Singh",handle:"kabir-sec",avatar:"https://i.pravatar.cc/100?img=11",time:"10:37 AM",text:"Sharing this beginner-friendly security issue from OWASP — it’s a nice first contribution for anyone wanting to learn the workflow.",reactions:12},
-];
-const channels=["general","introductions","open-source-help","hackathons","show-and-tell"];
-export function Community(){
- const [channel,setChannel]=useState("general"),[messages,setMessages]=useState(initial),[draft,setDraft]=useState(""),[liked,setLiked]=useState<number[]>([]);
- const send=()=>{const text=draft.trim();if(!text)return;setMessages(old=>[...old,{id:Date.now(),name:"Dhruv Sharma",handle:"dhruv-dev",avatar:"https://i.pravatar.cc/100?img=47",time:"Just now",text}]);setDraft("")};
- return <section className="community-page"><aside className="community-side"><div className="community-title"><span className="college-seal">J</span><div><b>JECRC University</b><small>516 members</small></div></div><div className="channel-label">CHANNELS</div>{channels.map(item=><button key={item} onClick={()=>setChannel(item)} className={channel===item?"active":""}><Hash size={16}/>{item}</button>)}<div className="channel-label">DIRECT MESSAGES</div><button><i className="online"/> Akshat Sharma</button><button><i className="online"/> Priya Sharma</button><button><i/> Ananya Jain</button></aside><main className="chat-main"><header className="chat-header"><div><h2><Hash size={20}/>{channel}</h2><p>JECRC builders sharing, learning, and shipping together.</p></div><div className="chat-members"><Users size={17}/> 187 online</div></header><div className="chat-feed"><div className="chat-welcome"><Pill>WELCOME TO #{channel}</Pill><h1>One campus. A thousand ideas.</h1><p>Ask for help, find teammates, share progress, or cheer on someone else.</p></div>{messages.map(message=><article className="chat-message" key={message.id}><img src={message.avatar}/><div><div><b>{message.name}</b><span>@{message.handle} · {message.time}</span></div><p>{message.text}</p><button className={liked.includes(message.id)?"reaction liked":"reaction"} onClick={()=>setLiked(old=>old.includes(message.id)?old.filter(id=>id!==message.id):[...old,message.id])}><Heart size={13} fill={liked.includes(message.id)?"currentColor":"none"}/> {(message.reactions||0)+(liked.includes(message.id)?1:0)}</button></div></article>)}</div><div className="chat-compose"><button><Image size={19}/></button><input value={draft} onChange={e=>setDraft(e.target.value)} onKeyDown={e=>e.key==="Enter"&&send()} placeholder={`Message #${channel}`}/><button className="send" onClick={send} disabled={!draft.trim()}><Send size={17}/></button></div></main><aside className="community-members"><Pill>COMMUNITY SPACE</Pill><h3>Currently active</h3><p>Connect with builders in your college who are online right now.</p>{initial.map(message=><div className="online-person" key={message.id}><img src={message.avatar}/><span><b>{message.name}</b><small>{message.handle==="priya-oss"?"Reviewing a PR":"Building in public"}</small></span><i className="online"/></div>)}<a href="/university/jecrc/members">Browse all members →</a></aside></section>
+
+const channels = ["general", "introductions", "open-source-help", "hackathons", "show-and-tell"];
+
+export function Community() {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const [channel, setChannel] = useState("general");
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const { data: messages = [] } = useData(
+    ["community-messages", user?.communityId, channel],
+    () => api.communityMessages(channel),
+  );
+  const { data: members = [] } = useData(
+    ["community-members", user?.communityId],
+    async () => (user?.communityId ? api.communityMembers(user.communityId) : []),
+  );
+
+  const send = async () => {
+    const text = draft.trim();
+    if (!text || sending || !user?.communityId) return;
+    setSending(true);
+    try {
+      await api.postCommunityMessage(channel, text);
+      setDraft("");
+      await queryClient.invalidateQueries({ queryKey: ["community-messages", user.communityId, channel] });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const react = async (id: string) => {
+    await api.reactCommunityMessage(id);
+    await queryClient.invalidateQueries({ queryKey: ["community-messages", user?.communityId, channel] });
+  };
+
+  if (!user?.communityId) {
+    return (
+      <section className="page-content">
+        <div className="empty-state">
+          You haven’t joined a community yet. <Link to="/onboarding">Pick or create a community</Link> to chat with members.
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="community-page">
+      <aside className="community-side">
+        <div className="community-title">
+          <span className="college-seal">{(user.communityName || "C")[0]}</span>
+          <div>
+            <b>{user.communityName}</b>
+            <small>{members.length} members</small>
+          </div>
+        </div>
+        <div className="channel-label">CHANNELS</div>
+        {channels.map((item) => (
+          <button key={item} onClick={() => setChannel(item)} className={channel === item ? "active" : ""}>
+            <Hash size={16} />
+            {item}
+          </button>
+        ))}
+      </aside>
+      <main className="chat-main">
+        <header className="chat-header">
+          <div>
+            <h2>
+              <Hash size={20} />
+              {channel}
+            </h2>
+            <p>{user.communityName} builders sharing, learning, and shipping together.</p>
+          </div>
+          <div className="chat-members">
+            <Users size={17} /> {members.length} builders
+          </div>
+        </header>
+        <div className="chat-feed">
+          <div className="chat-welcome">
+            <Pill>WELCOME TO #{channel}</Pill>
+            <h1>{user.communityName}</h1>
+            <p>Ask for help, find teammates, share progress, or cheer on someone else.</p>
+          </div>
+          {messages.map((message) => (
+            <article className="chat-message" key={message.id}>
+              <img src={message.user.avatarUrl} alt={message.user.username} />
+              <div>
+                <div>
+                  <b>{message.user.displayName}</b>
+                  <span>
+                    @{message.user.username} · {new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                  </span>
+                </div>
+                <p>{message.text}</p>
+                <button className="reaction" onClick={() => react(message.id)}>
+                  <Heart size={13} /> {message.reactions}
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+        <div className="chat-compose">
+          <input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && send()}
+            placeholder={`Message #${channel}`}
+          />
+          <button className="send" onClick={send} disabled={!draft.trim() || sending}>
+            <Send size={17} />
+          </button>
+        </div>
+      </main>
+      <aside className="community-members">
+        <Pill>COMMUNITY MEMBERS</Pill>
+        <h3>Top builders</h3>
+        <p>Developers in {user.communityName}.</p>
+        {members.slice(0, 6).map((m) => (
+          <div className="online-person" key={m.id}>
+            <img src={m.avatarUrl} alt={m.username} />
+            <span>
+              <b>{m.displayName}</b>
+              <small>@{m.username} · {m.score} pts</small>
+            </span>
+            <i className="online" />
+          </div>
+        ))}
+        <Link to="/university/jecrc/members">Browse all members →</Link>
+      </aside>
+    </section>
+  );
 }
