@@ -190,7 +190,10 @@ export function UsersPage() {
           <>
             <Link className="identity" to={"/u/" + p.username}>
               <img src={p.avatarUrl} alt={p.username} />
-              <b>@{p.username}</b>
+              <span>
+                <b>@{p.username}</b>
+                <small>{p.isBlocked ? "blocked" : "active"}</small>
+              </span>
             </Link>
             <span>{p.communityName || "—"}</span>
             <span>{p.score}</span>

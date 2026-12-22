@@ -9,7 +9,7 @@ export function useToast() {
     message,
     show: (t: string) => {
       setMessage(t);
-      setTimeout(() => setMessage(""), 3200);
+      setTimeout(() => setMessage(""), 3500);
     },
   };
 }
@@ -32,66 +32,142 @@ const memberNav = [
 
 function Header() {
   const { role, user, logout } = useAuth();
-  const [open, setOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const { data: summary } = useData(["summary-header", user?.id], async () => {
     if (!user) return null;
     return api.summary();
   });
 
+  const closeAll = () => {
+    setMenuOpen(false);
+    setMobileOpen(false);
+  };
+
   return (
-    <header className="topbar">
-      <Link to="/" className="brand">
-        <span className="brand-mark">
-          <Github size={18} />
-        </span>
-        GitHub League
-      </Link>
-      <nav className={role === "guest" ? "guest-nav" : "member-nav"}>
-        {(role === "guest" ? guestNav : memberNav).map(([t, p]) => (
-          <Link key={p} to={p} onClick={() => setOpen(false)}>
-            {t}
-          </Link>
-        ))}
-      </nav>
-      <div className="header-actions">
-        {role === "guest" ? (
-          <Link className="button dark small" to="/login">
-            <Github size={16} /> Login with GitHub
-          </Link>
-        ) : (
-          <>
-            <Link to="/notifications" className="icon-button" aria-label="Notifications">
-              <Bell size={18} />
-              {(summary?.unreadNotifications ?? 0) > 0 && <i />}
+    <>
+      <header className="topbar">
+        <Link to="/" className="brand" onClick={closeAll}>
+          <span className="brand-mark">
+            <Github size={18} />
+          </span>
+          GitHub League
+        </Link>
+        <nav className={role === "guest" ? "guest-nav" : "member-nav"}>
+          {(role === "guest" ? guestNav : memberNav).map(([t, p]) => (
+            <Link key={p} to={p} onClick={closeAll}>
+              {t}
             </Link>
-            <button className="profile-chip" onClick={() => setOpen(!open)}>
-              <img src={user!.avatarUrl} alt={user!.username} />
-              <span>@{user!.username}</span>
-              <ChevronDown size={15} />
-            </button>
-            {open && (
-              <div className="profile-menu" onClick={() => setOpen(false)}>
-                <Link to="/dashboard">Dashboard</Link>
-                <Link to="/discover">Explore &amp; Quests</Link>
-                <Link to="/bounties">Bounties</Link>
-                <Link to="/talent">Talent Pool</Link>
-                <Link to="/repositories">GitHub repos</Link>
-                <Link to="/universities">Communities</Link>
-                <Link to="/achievements">Achievements</Link>
-                <Link to="/pricing">Plans &amp; Pro</Link>
-                <Link to="/profile">Your profile</Link>
-                <Link to="/settings">Settings</Link>
-                {role === "admin" && <Link to="/admin">Admin console</Link>}
-                <button onClick={logout}>Log out</button>
+          ))}
+        </nav>
+        <div className="header-actions">
+          {role === "guest" ? (
+            <Link className="button dark small" to="/login">
+              <Github size={16} /> Login with GitHub
+            </Link>
+          ) : (
+            <>
+              <Link to="/notifications" className="icon-button" aria-label="Notifications">
+                <Bell size={18} />
+                {(summary?.unreadNotifications ?? 0) > 0 && <i />}
+              </Link>
+              <button className="profile-chip" onClick={() => setMenuOpen(!menuOpen)}>
+                <img src={user!.avatarUrl} alt={user!.username} />
+                <span>@{user!.username}</span>
+                <ChevronDown size={15} />
+              </button>
+              {menuOpen && (
+                <div className="profile-menu" onClick={() => setMenuOpen(false)}>
+                  <Link to="/dashboard">Dashboard</Link>
+                  <Link to="/discover">Explore &amp; Quests</Link>
+                  <Link to="/bounties">Bounties</Link>
+                  <Link to="/talent">Talent Pool</Link>
+                  <Link to="/repositories">GitHub repos</Link>
+                  <Link to="/universities">Communities</Link>
+                  <Link to="/achievements">Achievements</Link>
+                  <Link to="/pricing">Plans &amp; Pro</Link>
+                  <Link to="/profile">Your profile</Link>
+                  <Link to="/settings">Settings</Link>
+                  {role === "admin" && <Link to="/admin">Admin console</Link>}
+                  <button onClick={logout}>Log out</button>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+        <button
+          className="mobile-menu"
+          onClick={() => setMobileOpen(!mobileOpen)}
+          aria-label="Toggle navigation menu"
+          aria-expanded={mobileOpen}
+        >
+          {mobileOpen ? <X /> : <Menu />}
+        </button>
+      </header>
+      {mobileOpen && (
+        <nav className="mobile-drawer" aria-label="Mobile navigation">
+          {role === "guest" ? (
+            <>
+              {guestNav.map(([t, p]) => (
+                <Link key={p} to={p} onClick={closeAll}>
+                  {t}
+                </Link>
+              ))}
+              <Link to="/leaderboard" onClick={closeAll}>
+                Rankings
+              </Link>
+              <Link className="button dark full" to="/login" onClick={closeAll}>
+                <Github size={16} /> Login with GitHub
+              </Link>
+            </>
+          ) : (
+            <>
+              <div className="mobile-user-row">
+                <img src={user!.avatarUrl} alt={user!.username} />
+                <span>
+                  <b>{user!.displayName}</b>
+                  <small>@{user!.username}</small>
+                </span>
               </div>
-            )}
-          </>
-        )}
-      </div>
-      <button className="mobile-menu" onClick={() => setOpen(!open)} aria-label="Toggle menu">
-        {open ? <X /> : <Menu />}
-      </button>
-    </header>
+              {memberNav.map(([t, p]) => (
+                <Link key={p} to={p} onClick={closeAll}>
+                  {t}
+                </Link>
+              ))}
+              <Link to="/repositories" onClick={closeAll}>
+                GitHub repos
+              </Link>
+              <Link to="/notifications" onClick={closeAll}>
+                Notifications &amp; Inbox
+              </Link>
+              <Link to="/pricing" onClick={closeAll}>
+                Plans &amp; Pro
+              </Link>
+              <Link to="/profile" onClick={closeAll}>
+                Your profile
+              </Link>
+              <Link to="/settings" onClick={closeAll}>
+                Settings
+              </Link>
+              {role === "admin" && (
+                <Link to="/admin" onClick={closeAll}>
+                  Admin console
+                </Link>
+              )}
+              <button
+                className="button ghost full"
+                onClick={() => {
+                  closeAll();
+                  logout();
+                }}
+              >
+                Log out
+              </button>
+            </>
+          )}
+        </nav>
+      )}
+    </>
   );
 }
 

@@ -2,6 +2,7 @@ import { Octokit } from "@octokit/rest";
 import { ContributionStatus, ContributionType, type ScoringRule } from "@prisma/client";
 import { prisma } from "./prisma.js";
 import { decrypt } from "./crypto.js";
+import { normalizeDiscoverLanguage } from "./validators.js";
 
 type GitHubContribution = {
   nodeId: string;
@@ -42,20 +43,74 @@ export async function fetchUserRepos(encryptedToken: string) {
   }));
 }
 
-export async function searchGoodFirstIssues(language?: string, encryptedToken?: string) {
-  const octokit = encryptedToken
-    ? new Octokit({ auth: decrypt(encryptedToken) })
-    : new Octokit();
-  const langFilter =
-    language && language.toLowerCase() !== "all" ? ` language:${language}` : "";
-  const { data } = await octokit.rest.search.issuesAndPullRequests({
-    q: `label:"good first issue" state:open is:issue no:assignee${langFilter}`,
-    sort: "updated",
-    order: "desc",
-    per_page: 24,
-  });
+export type GoodFirstIssueDto = {
+  id: string;
+  number: number;
+  title: string;
+  url: string;
+  repoName: string;
+  repoUrl: string;
+  comments: number;
+  createdAt: string;
+  updatedAt: string;
+  labels: string[];
+};
 
-  return data.items.map((item) => {
+const ISSUES_CACHE_TTL_MS = 3 * 60_000;
+const issuesCache = new Map<
+  string,
+  { expiresAt: number; payload: { items: GoodFirstIssueDto[]; totalCount: number; page: number; hasMore: boolean } }
+>();
+
+export async function searchGoodFirstIssues(
+  language?: string,
+  page = 1,
+  encryptedToken?: string,
+) {
+  const safeLang = normalizeDiscoverLanguage(language);
+  const safePage = Math.max(1, Math.min(10, Math.floor(page) || 1));
+  const perPage = 18;
+  const cacheKey = `${safeLang}:${safePage}`;
+
+  const cached = issuesCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.payload;
+  }
+
+  const langFilter = safeLang !== "All" ? ` language:${safeLang}` : "";
+  const query = `label:"good first issue" state:open is:issue no:assignee${langFilter}`;
+
+  const runSearch = async (token?: string) => {
+    const octokit = token ? new Octokit({ auth: token }) : new Octokit();
+    return octokit.rest.search.issuesAndPullRequests({
+      q: query,
+      sort: "updated",
+      order: "desc",
+      per_page: perPage,
+      page: safePage,
+    });
+  };
+
+  let data;
+  if (encryptedToken) {
+    try {
+      const res = await runSearch(decrypt(encryptedToken));
+      data = res.data;
+    } catch (err: any) {
+      // If stored user OAuth token was revoked or invalid, fall back to unauthenticated public search
+      if (err?.status === 401 || err?.name === "Error") {
+        const res = await runSearch();
+        data = res.data;
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    const res = await runSearch();
+    data = res.data;
+  }
+
+  const items: GoodFirstIssueDto[] = data.items.map((item) => {
     const repoName = item.repository_url.split("/").slice(-2).join("/");
     return {
       id: item.node_id,
@@ -73,6 +128,39 @@ export async function searchGoodFirstIssues(language?: string, encryptedToken?: 
         .slice(0, 4),
     };
   });
+
+  const payload = {
+    items,
+    totalCount: Math.min(data.total_count, perPage * 10),
+    page: safePage,
+    hasMore: safePage < 10 && safePage * perPage < Math.min(data.total_count, perPage * 10),
+  };
+
+  issuesCache.set(cacheKey, {
+    expiresAt: Date.now() + ISSUES_CACHE_TTL_MS,
+    payload,
+  });
+
+  return payload;
+}
+
+export async function recomputeUserScore(userId: string): Promise<number> {
+  const [contribSum, questSum] = await Promise.all([
+    prisma.contribution.aggregate({
+      where: { userId },
+      _sum: { points: true },
+    }),
+    prisma.questCompletion.aggregate({
+      where: { userId },
+      _sum: { pointsAwarded: true },
+    }),
+  ]);
+  const total = (contribSum._sum.points || 0) + (questSum._sum.pointsAwarded || 0);
+  await prisma.user.update({
+    where: { id: userId },
+    data: { score: total },
+  });
+  return total;
 }
 
 export async function syncUser(userId: string) {
@@ -222,16 +310,18 @@ export async function syncUser(userId: string) {
       }
     }
 
-    const sum = await prisma.contribution.aggregate({
-      where: { userId },
-      _sum: { points: true },
+    // Award auditable one-time quest bonus (+30 pts) if user reached 3+ merged PRs
+    const mergedCount = await prisma.contribution.count({
+      where: { userId, type: "PULL_REQUEST", status: "MERGED" },
     });
-    const newScore = sum._sum.points || 0;
+    if (mergedCount >= 3) {
+      await prisma.questCompletion.createMany({
+        data: [{ userId, questId: "q-merger", pointsAwarded: 30 }],
+        skipDuplicates: true,
+      });
+    }
 
-    await prisma.user.update({
-      where: { id: userId },
-      data: { score: newScore },
-    });
+    const newScore = await recomputeUserScore(userId);
 
     await prisma.syncLog.update({
       where: { id: log.id },

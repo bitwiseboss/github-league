@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from "recharts";
 import { Activity, ArrowRight, Bell, Briefcase, Check, CircleHelp, Copy, ExternalLink, Loader2, Sparkles } from "lucide-react";
-import { api, useAuth, useData, type User } from "../state/auth";
+import { api, extractApiError, safeHref, useAuth, useData, type User } from "../state/auth";
 import { Heatmap, Pill, Skeleton, useToast } from "../components/ui";
 
 export function Dashboard() {
@@ -36,6 +36,7 @@ export function Dashboard() {
 
   const badgeUrl = `${window.location.origin}/api/badge/${user?.username || "you"}.svg`;
   const badgeMarkdown = `[![GitHub League](${badgeUrl})](${window.location.origin}/u/${user?.username || "you"})`;
+  const viewsVal = summary?.profileViews ?? user?.profileViews ?? null;
 
   return (
     <section className="page-content dashboard">
@@ -66,7 +67,11 @@ export function Dashboard() {
         {[
           ["Total score", (summary?.score ?? user?.score ?? 0).toLocaleString(), `+${summary?.weeklyPoints ?? 0} pts this week`],
           ["Current rank", `#${summary?.rank ?? user?.rank ?? 1}`, `${summary?.weeklyStreak ?? 0} week active streak`],
-          ["Profile views", String(summary?.profileViews ?? user?.profileViews ?? 0), `${summary?.outreachCount ?? 0} recruiter messages`],
+          [
+            "Profile views",
+            viewsVal === null ? "Pro" : String(viewsVal),
+            viewsVal === null ? "Upgrade to Pro for visitor stats" : `${summary?.outreachCount ?? 0} recruiter messages`,
+          ],
           ["Merged PRs", String(summary?.mergedPrs ?? 0), `${summary?.totalContributions ?? 0} synced items`],
         ].map(([label, value, meta], i) => (
           <article key={label} className="stat">
@@ -172,7 +177,7 @@ export function Dashboard() {
           <Skeleton />
         ) : items.length ? (
           items.slice(0, 5).map((c) => (
-            <a href={c.repoUrl} target="_blank" rel="noreferrer" className="activity-row" key={c.id}>
+            <a href={safeHref(c.repoUrl)} target="_blank" rel="noreferrer" className="activity-row" key={c.id}>
               <span className={"type " + c.type}>
                 {c.type === "PR" ? "↗" : c.type === "ISSUE" ? "!" : "✓"}
               </span>
@@ -300,7 +305,7 @@ export function Contributions() {
           </div>
         ) : visible.length ? (
           visible.map((c) => (
-            <a href={c.repoUrl} target="_blank" rel="noreferrer" className="table-row" key={c.id}>
+            <a href={safeHref(c.repoUrl)} target="_blank" rel="noreferrer" className="table-row" key={c.id}>
               <span>
                 <b>{c.title}</b>
                 <small>{c.repoName}</small>
@@ -362,6 +367,7 @@ export function Profile({ editable = false }: { editable?: boolean }) {
   if (badges.length === 0) badges.push("Joined GitHub League");
 
   const badgeMarkdown = `[![GitHub League](${window.location.origin}/api/badge/${user.username}.svg)](${window.location.origin}/u/${user.username})`;
+  const safeSponsor = safeHref(user.sponsorUrl);
 
   return (
     <section className="page-content profile">
@@ -378,14 +384,14 @@ export function Profile({ editable = false }: { editable?: boolean }) {
           <p>
             @{user.username}
             {user.headline ? ` · ${user.headline}` : ""} ·{" "}
-            <a href={user.githubUrl} target="_blank" rel="noreferrer">
+            <a href={safeHref(user.githubUrl)} target="_blank" rel="noreferrer">
               github.com/{user.username}
             </a>
           </p>
         </div>
         <div className="profile-actions">
-          {user.sponsorUrl && (
-            <a href={user.sponsorUrl} target="_blank" rel="noreferrer" className="button lime">
+          {safeSponsor !== "#" && (
+            <a href={safeSponsor} target="_blank" rel="noreferrer" className="button lime">
               <Sparkles size={15} /> Sponsor <ExternalLink size={13} />
             </a>
           )}
@@ -408,6 +414,7 @@ export function Profile({ editable = false }: { editable?: boolean }) {
       {editing ? (
         <ProfileEditor
           user={user}
+          onError={(msg) => toast.show(msg)}
           done={async () => {
             setEditing(false);
             await Promise.all([
@@ -435,7 +442,7 @@ export function Profile({ editable = false }: { editable?: boolean }) {
               ["Current rank", "#" + user.rank],
               ["Total score", user.score.toLocaleString()],
               ["Merged PRs", String(user.mergedPrs ?? 0)],
-              ["Profile views", String(user.profileViews ?? 0)],
+              ["Profile views", user.profileViews === null ? "Pro" : String(user.profileViews)],
             ].map(([a, b]) => (
               <article className="stat" key={a}>
                 <span>{a}</span>
@@ -476,7 +483,15 @@ export function Profile({ editable = false }: { editable?: boolean }) {
   );
 }
 
-export function ProfileEditor({ user, done }: { user: User; done: () => void | Promise<void> }) {
+export function ProfileEditor({
+  user,
+  done,
+  onError,
+}: {
+  user: User;
+  done: () => void | Promise<void>;
+  onError?: (msg: string) => void;
+}) {
   const [displayName, setDisplayName] = useState(user.displayName);
   const [headline, setHeadline] = useState(user.headline || "");
   const [skillsText, setSkillsText] = useState((user.skills || []).join(", "));
@@ -509,6 +524,8 @@ export function ProfileEditor({ user, done }: { user: User; done: () => void | P
             visibility: isPublic ? "public" : "private",
           });
           await done();
+        } catch (err) {
+          onError?.(extractApiError(err, "Check URLs (must start with https://) and try again."));
         } finally {
           setSaving(false);
         }
@@ -535,7 +552,7 @@ export function ProfileEditor({ user, done }: { user: User; done: () => void | P
         />
       </label>
       <label>
-        Sponsor / Tip URL (optional — GitHub Sponsors, BuyMeACoffee, etc.)
+        Sponsor / Tip HTTPS URL (optional — GitHub Sponsors, BuyMeACoffee, etc.)
         <input
           type="url"
           value={sponsorUrl}
@@ -548,11 +565,11 @@ export function ProfileEditor({ user, done }: { user: User; done: () => void | P
         <textarea value={bio} onChange={(e) => setBio(e.target.value)} />
       </label>
       <label>
-        Avatar URL
-        <input value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} />
+        Avatar HTTPS URL
+        <input type="url" value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} />
       </label>
       <label className="switch-label">
-        Open to Work / Internships (visible in Talent Pool){" "}
+        Open to Work / Internships (consent to Talent Pool outreach){" "}
         <input type="checkbox" checked={openToWork} onChange={(e) => setOpenToWork(e.target.checked)} />
         <i />
       </label>

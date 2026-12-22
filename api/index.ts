@@ -1,24 +1,46 @@
-// @ts-nocheck
 import express from "express";
 import cookieParser from "cookie-parser";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
 import axios from "axios";
 import crypto from "node:crypto";
+import type { User } from "@prisma/client";
 import { z, ZodError, type ZodTypeAny } from "zod";
 import { ensureSeeded, prisma } from "./_lib/prisma.js";
-import { encrypt } from "./_lib/crypto.js";
-import { fetchUserRepos, searchGoodFirstIssues, syncUser } from "./_lib/sync.js";
+import { encrypt, getSessionSecret } from "./_lib/crypto.js";
+import { createPersistentRateLimiter } from "./_lib/rateLimit.js";
+import {
+  fetchUserRepos,
+  recomputeUserScore,
+  searchGoodFirstIssues,
+  syncUser,
+} from "./_lib/sync.js";
+import {
+  escXml,
+  isAllowedOrigin,
+  isBotUserAgent,
+  isSafeHttpsUrl,
+  isValidRepoFullName,
+  normalizeDiscoverLanguage,
+  parseGitHubIssueUrl,
+  parseGitHubPrUrl,
+  truncateText,
+} from "./_lib/validators.js";
 
-const SESSION_SECRET =
-  process.env.SESSION_SECRET || "development-session-secret-change-me";
+declare global {
+  namespace Express {
+    interface Request {
+      user?: User;
+    }
+  }
+}
+
 const FRONTEND_ORIGIN =
   process.env.FRONTEND_ORIGIN || "https://github-league-delta.vercel.app";
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "";
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || "";
 const GITHUB_CALLBACK_URL =
   process.env.GITHUB_CALLBACK_URL ||
-  `${FRONTEND_ORIGIN}/api/auth/github/callback`;
+  `${FRONTEND_ORIGIN.split(",")[0].trim()}/api/auth/github/callback`;
 
 class ApiError extends Error {
   constructor(
@@ -30,14 +52,18 @@ class ApiError extends Error {
   }
 }
 
+const paramStr = (value: string | string[] | undefined): string =>
+  Array.isArray(value) ? value[0] || "" : value || "";
+
 const validate =
-  (schema: ZodTypeAny) => (req: express.Request, res: express.Response, next: express.NextFunction) => {
+  (schema: ZodTypeAny) =>
+  (req: express.Request, res: express.Response, next: express.NextFunction) => {
     try {
       const parsed = schema.parse({
         body: req.body,
         query: req.query,
         params: req.params,
-      });
+      }) as { body: unknown; query: express.Request["query"] };
       req.body = parsed.body;
       req.query = parsed.query;
       next();
@@ -55,11 +81,15 @@ const validate =
     }
   };
 
-const requireAuth = async (req: express.Request, _res: express.Response, next: express.NextFunction) => {
+const requireAuth = async (
+  req: express.Request,
+  _res: express.Response,
+  next: express.NextFunction,
+) => {
   try {
     const id = req.signedCookies?.session;
     if (!id) throw new ApiError(401, "UNAUTHENTICATED", "Sign in is required");
-    const user = await prisma.user.findUnique({ where: { id } });
+    const user = await prisma.user.findUnique({ where: { id: String(id) } });
     if (!user || user.isBlocked) {
       throw new ApiError(401, "UNAUTHENTICATED", "Your session is invalid");
     }
@@ -70,7 +100,11 @@ const requireAuth = async (req: express.Request, _res: express.Response, next: e
   }
 };
 
-const requireAdmin = (req: express.Request, _res: express.Response, next: express.NextFunction) =>
+const requireAdmin = (
+  req: express.Request,
+  _res: express.Response,
+  next: express.NextFunction,
+) =>
   req.user?.isAdmin
     ? next()
     : next(new ApiError(403, "FORBIDDEN", "Administrator access is required"));
@@ -89,7 +123,10 @@ const envelope = (
   { page: p, pageSize }: { page: number; pageSize: number },
 ) => ({ data, meta: { total, page: p, pageSize } });
 
-const publicUser = (u: any) => ({
+const hasProAnalytics = (plan?: string | null, isAdmin?: boolean) =>
+  Boolean(isAdmin || plan === "pro" || plan === "recruiter");
+
+const publicUser = (u: User & { community?: { name: string } | null; rank?: number }) => ({
   id: u.id,
   username: u.username,
   displayName: u.displayName,
@@ -109,15 +146,8 @@ const publicUser = (u: any) => ({
   openToWork: Boolean(u.openToWork),
   sponsorUrl: u.sponsorUrl || null,
   plan: u.plan || "free",
-  profileViews: u.profileViews ?? 0,
+  profileViews: hasProAnalytics(u.plan, u.isAdmin) ? u.profileViews ?? 0 : null,
 });
-
-const escXml = (v: string) =>
-  String(v)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
 
 function buildWeeklyStreak(dates: Date[]): number {
   if (!dates.length) return 0;
@@ -133,7 +163,6 @@ function buildWeeklyStreak(dates: Date[]): number {
   const cursor = new Date();
   cursor.setUTCHours(0, 0, 0, 0);
   cursor.setUTCDate(cursor.getUTCDate() - cursor.getUTCDay());
-  // Allow current week or previous week to start active streak
   if (!weekBuckets.has(cursor.toISOString().slice(0, 10))) {
     cursor.setUTCDate(cursor.getUTCDate() - 7);
   }
@@ -144,6 +173,10 @@ function buildWeeklyStreak(dates: Date[]): number {
   return streak;
 }
 
+const httpsUrlSchema = z
+  .string()
+  .refine(isSafeHttpsUrl, "Must be a valid HTTPS URL");
+
 const app = express();
 app.set("trust proxy", 1);
 
@@ -153,9 +186,19 @@ app.use((req, _res, next) => {
   next();
 });
 
-app.use(cors({ origin: true, credentials: true }));
-app.use(express.json());
-app.use(cookieParser(SESSION_SECRET));
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (isAllowedOrigin(origin, FRONTEND_ORIGIN)) {
+        return callback(null, true);
+      }
+      return callback(new ApiError(403, "FORBIDDEN_ORIGIN", "Origin is not allowed by CORS"));
+    },
+    credentials: true,
+  }),
+);
+app.use(express.json({ limit: "256kb" }));
+app.use(cookieParser(getSessionSecret()));
 
 app.use(async (_req, _res, next) => {
   try {
@@ -166,19 +209,47 @@ app.use(async (_req, _res, next) => {
   }
 });
 
-const authLimit = rateLimit({
+const authLimit = createPersistentRateLimiter({
+  prefix: "auth",
   windowMs: 15 * 60_000,
   max: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
+  keyGenerator: (r) => r.ip || "unknown",
 });
 
-const syncLimit = rateLimit({
+const syncLimit = createPersistentRateLimiter({
+  prefix: "sync",
   windowMs: 60_000,
   max: 3,
-  keyGenerator: (r) => r.user?.id || r.ip,
-  standardHeaders: true,
-  legacyHeaders: false,
+});
+
+const bountyCreateLimit = createPersistentRateLimiter({
+  prefix: "bounty_create",
+  windowMs: 60 * 60_000,
+  max: 10,
+});
+
+const bountyClaimLimit = createPersistentRateLimiter({
+  prefix: "bounty_claim",
+  windowMs: 60 * 60_000,
+  max: 15,
+});
+
+const outreachLimit = createPersistentRateLimiter({
+  prefix: "outreach",
+  windowMs: 60 * 60_000,
+  max: 10,
+});
+
+const monetizationLimit = createPersistentRateLimiter({
+  prefix: "monetization",
+  windowMs: 60 * 60_000,
+  max: 5,
+});
+
+const messageLimit = createPersistentRateLimiter({
+  prefix: "community_msg",
+  windowMs: 60_000,
+  max: 30,
 });
 
 const querySchema = z.object({
@@ -190,26 +261,30 @@ const querySchema = z.object({
 });
 
 const isSecureCookie = (req: express.Request) =>
-  req.secure || req.headers["x-forwarded-proto"] === "https" || process.env.NODE_ENV === "production";
+  req.secure ||
+  req.headers["x-forwarded-proto"] === "https" ||
+  process.env.NODE_ENV === "production";
 
 app.get("/health", (_q, r) => r.json({ data: { status: "ok" } }));
 
 // Embeddable SVG Proof-of-Work Badge for GitHub Profile READMEs
 app.get("/badge/:username.svg", async (req, res) => {
-  const username = String(req.params.username || "").trim();
+  const username = paramStr(req.params.username).trim();
   const u = await prisma.user.findUnique({
     where: { username },
     include: { community: true },
   });
 
-  if (!u || u.visibility === "private") {
-    res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
+  if (!u || u.visibility === "private" || u.isBlocked) {
     res.setHeader("Cache-Control", "public, max-age=120");
     return res.send(
       `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="108" viewBox="0 0 420 108" role="img" aria-label="GitHub League Badge">
         <rect width="420" height="108" rx="14" fill="#101828"/>
         <text x="24" y="46" fill="#d7f266" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">GITHUB LEAGUE</text>
-        <text x="24" y="72" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="600">@${escXml(username)} — Profile not public yet</text>
+        <text x="24" y="72" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="600">@${escXml(truncateText(username, 24))} — Profile unavailable</text>
       </svg>`,
     );
   }
@@ -220,7 +295,12 @@ app.get("/badge/:username.svg", async (req, res) => {
     prisma.contribution.count({ where: { userId: u.id } }),
   ]);
 
-  res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  const safeCommunity = escXml(truncateText(u.community?.name || "Open Source Global", 28));
+  const safeUsername = escXml(truncateText(u.username, 26));
+  const safeSubtitle = escXml(
+    truncateText(u.headline || u.displayName, 44) + (u.openToWork ? "  •  Open to work" : ""),
+  );
+
   res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=600");
   res.send(
     `<svg xmlns="http://www.w3.org/2000/svg" width="490" height="132" viewBox="0 0 490 132" role="img" aria-label="GitHub League Proof of Work">
@@ -234,9 +314,9 @@ app.get("/badge/:username.svg", async (req, res) => {
       <rect x="1" y="1" width="488" height="130" rx="15" fill="none" stroke="#1d9a6c" stroke-opacity="0.45"/>
       <rect x="20" y="18" width="122" height="22" rx="11" fill="#d7f266"/>
       <text x="32" y="33" fill="#101828" font-family="Segoe UI, Arial, sans-serif" font-size="10" font-weight="800" letter-spacing="0.8">GITHUB LEAGUE</text>
-      <text x="470" y="34" text-anchor="end" fill="#98a2b3" font-family="Segoe UI, Arial, sans-serif" font-size="11">${escXml(u.community?.name || "Open Source Global")}</text>
-      <text x="20" y="68" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700">@${escXml(u.username)}</text>
-      <text x="20" y="88" fill="#98a2b3" font-family="Segoe UI, Arial, sans-serif" font-size="12">${escXml(u.headline || u.displayName)}${u.openToWork ? "  •  Open to work" : ""}</text>
+      <text x="470" y="34" text-anchor="end" fill="#98a2b3" font-family="Segoe UI, Arial, sans-serif" font-size="11">${safeCommunity}</text>
+      <text x="20" y="68" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="700">@${safeUsername}</text>
+      <text x="20" y="88" fill="#98a2b3" font-family="Segoe UI, Arial, sans-serif" font-size="12">${safeSubtitle}</text>
       <g transform="translate(20, 102)">
         <text x="0" y="12" fill="#d7f266" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">#${rank} Global</text>
         <text x="115" y="12" fill="#76d6a9" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">${u.score.toLocaleString()} pts</text>
@@ -405,32 +485,59 @@ app.get("/github/repos", requireAuth, async (req, res, next) => {
   }
 });
 
-// Live Good First Issues Explorer (powered by GitHub Search API)
+// Live Good First Issues Explorer (allowlisted language, pagination, caching, safe fallback)
 app.get("/discover/issues", async (req, res, next) => {
   try {
-    const language = typeof req.query.language === "string" ? req.query.language : undefined;
+    const rawLang = typeof req.query.language === "string" ? req.query.language : "All";
+    let safeLang: string;
+    try {
+      safeLang = normalizeDiscoverLanguage(rawLang);
+    } catch {
+      throw new ApiError(400, "INVALID_LANGUAGE", "Unsupported language filter");
+    }
+    const pageNum = Math.max(1, Math.min(10, Number(req.query.page) || 1));
     const viewerId = req.signedCookies?.session;
-    const viewer = viewerId ? await prisma.user.findUnique({ where: { id: viewerId } }) : null;
-    const issues = await searchGoodFirstIssues(language, viewer?.accessToken);
-    res.json({ data: issues });
-  } catch (e: any) {
-    if (e?.status === 403 || e?.status === 429) {
-      return res.json({ data: [], rateLimited: true });
+    const viewer = viewerId ? await prisma.user.findUnique({ where: { id: String(viewerId) } }) : null;
+    const result = await searchGoodFirstIssues(safeLang, pageNum, viewer?.accessToken);
+    res.setHeader("Cache-Control", "public, max-age=180");
+    res.json({
+      data: result.items,
+      meta: {
+        page: result.page,
+        totalCount: result.totalCount,
+        hasMore: result.hasMore,
+      },
+    });
+  } catch (e: unknown) {
+    const status = (e as { status?: number })?.status;
+    if (status === 403 || status === 429) {
+      return res.json({ data: [], rateLimited: true, meta: { page: 1, totalCount: 0, hasMore: false } });
     }
     next(e);
   }
 });
 
-// Active Quests tied to real user metrics
+// Active Quests tied to real, auditable DB state
 app.get("/quests", requireAuth, async (req, res, next) => {
   try {
     const u = await prisma.user.findUniqueOrThrow({ where: { id: req.user!.id } });
-    const [totalContribs, mergedPrs, reviews, claimsCount] = await Promise.all([
+    const [totalContribs, mergedPrs, reviews, approvedClaims] = await Promise.all([
       prisma.contribution.count({ where: { userId: u.id } }),
       prisma.contribution.count({ where: { userId: u.id, type: "PULL_REQUEST", status: "MERGED" } }),
       prisma.contribution.count({ where: { userId: u.id, type: "REVIEW" } }),
-      prisma.bountyClaim.count({ where: { claimantId: u.id } }),
+      prisma.bountyClaim.count({ where: { claimantId: u.id, status: "APPROVED" } }),
     ]);
+
+    // Ensure one-time auditable bonus credit when 3+ merged PRs reached
+    if (mergedPrs >= 3) {
+      const created = await prisma.questCompletion.createMany({
+        data: [{ userId: u.id, questId: "q-merger", pointsAwarded: 30 }],
+        skipDuplicates: true,
+      });
+      if (created.count > 0) {
+        await recomputeUserScore(u.id);
+      }
+    }
 
     const quests = [
       {
@@ -448,7 +555,7 @@ app.get("/quests", requireAuth, async (req, res, next) => {
         title: "Complete your Proof-of-Work card",
         description: "Add at least 2 skills and a developer headline so recruiters can find you.",
         category: "Career",
-        progress: Math.min(2, (u.skills?.length || 0) >= 2 ? 1 : 0) + (u.headline ? 1 : 0),
+        progress: Math.min(2, ((u.skills?.length || 0) >= 2 ? 1 : 0) + (u.headline ? 1 : 0)),
         target: 2,
         rewardLabel: "Talent Pool Ready",
         completed: (u.skills?.length || 0) >= 2 && Boolean(u.headline),
@@ -470,7 +577,7 @@ app.get("/quests", requireAuth, async (req, res, next) => {
         category: "Builder",
         progress: Math.min(3, mergedPrs),
         target: 3,
-        rewardLabel: "+30 League Pts",
+        rewardLabel: "+30 League Pts (Audited)",
         completed: mergedPrs >= 3,
       },
       {
@@ -485,13 +592,13 @@ app.get("/quests", requireAuth, async (req, res, next) => {
       },
       {
         id: "q-bounty",
-        title: "Tackle a Bounty Issue",
-        description: "Submit a PR claim against an open-source bounty on the Bounties board.",
+        title: "Complete an Approved Bounty",
+        description: "Have a PR claim approved by a bounty sponsor on the Bounties board.",
         category: "Bounties",
-        progress: Math.min(1, claimsCount),
+        progress: Math.min(1, approvedClaims),
         target: 1,
-        rewardLabel: "Earn Rewards",
-        completed: claimsCount >= 1,
+        rewardLabel: "Verified Bounty Solver",
+        completed: approvedClaims >= 1,
       },
     ];
     res.json({ data: quests });
@@ -560,7 +667,6 @@ app.get("/me/summary", requireAuth, async (req, res, next) => {
       trend.push({ week: label, score: cumulative });
     }
 
-    // Top external repos contributed to
     const repoMap = new Map<string, number>();
     for (const c of allContribs) {
       const name = c.repository?.fullName || "external/repo";
@@ -582,7 +688,7 @@ app.get("/me/summary", requireAuth, async (req, res, next) => {
         lastSyncedAt: lastSync?.finishedAt || null,
         unreadNotifications,
         outreachCount: unreadOutreach,
-        profileViews: u.profileViews,
+        profileViews: hasProAnalytics(u.plan, u.isAdmin) ? u.profileViews : null,
         topRepos,
         heatmap,
         trend,
@@ -663,20 +769,42 @@ app.post("/users/me/community", requireAuth, async (req, res, next) => {
 app.get("/users/by-username/:username", async (req, res, next) => {
   try {
     const viewerId = req.signedCookies?.session;
+    const username = paramStr(req.params.username);
     const u = await prisma.user.findUnique({
-      where: { username: req.params.username },
+      where: { username },
       include: { community: true },
     });
-    if (!u || (u.visibility === "private" && u.id !== viewerId)) {
+    if (!u || u.isBlocked || (u.visibility === "private" && u.id !== viewerId)) {
       throw new ApiError(404, "NOT_FOUND", "User not found");
     }
 
-    if (viewerId !== u.id) {
+    // Deduplicated, bot-resistant profile view counting via 1h signed cookie
+    const ua = req.headers["user-agent"];
+    let viewedList: string[] = [];
+    try {
+      const rawCookie = req.signedCookies?.viewed_profiles;
+      if (typeof rawCookie === "string") {
+        const parsed = JSON.parse(rawCookie);
+        if (Array.isArray(parsed)) viewedList = parsed.filter((x) => typeof x === "string");
+      }
+    } catch {
+      viewedList = [];
+    }
+
+    if (viewerId !== u.id && !isBotUserAgent(ua) && !viewedList.includes(u.username)) {
       await prisma.user.update({
         where: { id: u.id },
         data: { profileViews: { increment: 1 } },
       });
       u.profileViews += 1;
+      const updatedViewed = [...viewedList.slice(-19), u.username];
+      res.cookie("viewed_profiles", JSON.stringify(updatedViewed), {
+        httpOnly: true,
+        secure: isSecureCookie(req),
+        sameSite: "lax",
+        signed: true,
+        maxAge: 60 * 60_000,
+      });
     }
 
     const [rank, mergedPrs, allContribs] = await Promise.all([
@@ -723,10 +851,10 @@ app.get("/users/by-username/:username", async (req, res, next) => {
 app.get("/users/:id", async (req, res, next) => {
   try {
     const u = await prisma.user.findUnique({
-      where: { id: req.params.id },
+      where: { id: paramStr(req.params.id) },
       include: { community: true },
     });
-    if (!u || u.visibility === "private") {
+    if (!u || u.isBlocked || u.visibility === "private") {
       throw new ApiError(404, "NOT_FOUND", "User not found");
     }
     const rank = (await prisma.user.count({ where: { score: { gt: u.score }, isBlocked: false } })) + 1;
@@ -739,7 +867,7 @@ app.get("/users/:id", async (req, res, next) => {
 app.get("/users/:id/contributions", validate(querySchema), async (req, res, next) => {
   try {
     const { page: pn, pageSize } = page(req.query);
-    const where = { userId: req.params.id };
+    const where = { userId: paramStr(req.params.id) };
     const [data, total] = await Promise.all([
       prisma.contribution.findMany({
         where,
@@ -766,10 +894,10 @@ app.patch("/users/me", requireAuth, async (req, res, next) => {
         skills: z.array(z.string().min(1).max(30)).max(12).optional(),
         openToWork: z.boolean().optional(),
         sponsorUrl: z
-          .union([z.string().url(), z.literal("")])
+          .union([httpsUrlSchema, z.literal("")])
           .optional()
           .transform((v) => (v === "" ? null : v)),
-        avatarUrl: z.string().url().optional(),
+        avatarUrl: httpsUrlSchema.optional(),
         visibility: z.enum(["public", "private"]).optional(),
       })
       .parse(req.body);
@@ -835,11 +963,11 @@ app.get("/leaderboard", validate(querySchema), async (req, res, next) => {
   }
 });
 
-// Talent Pool Discovery for Recruiters & Collaborators
+// Talent Pool Discovery (enforces Pro priority & case-insensitive skill matching)
 app.get("/talent", async (req, res, next) => {
   try {
     const search = String(req.query.search || "").trim();
-    const skill = String(req.query.skill || "").trim();
+    const skill = String(req.query.skill || "").trim().toLowerCase();
     const openOnly = req.query.openToWork === "true";
     const minScore = Number(req.query.minScore || 0) || 0;
 
@@ -849,7 +977,6 @@ app.get("/talent", async (req, res, next) => {
         visibility: "public",
         ...(openOnly ? { openToWork: true } : {}),
         ...(minScore > 0 ? { score: { gte: minScore } } : {}),
-        ...(skill ? { skills: { has: skill } } : {}),
         ...(search
           ? {
               OR: [
@@ -865,11 +992,24 @@ app.get("/talent", async (req, res, next) => {
         _count: { select: { contributions: true } },
       },
       orderBy: [{ openToWork: "desc" }, { score: "desc" }],
-      take: 60,
+      take: 120,
+    });
+
+    const filtered = skill
+      ? users.filter((u) => u.skills.some((s) => s.toLowerCase() === skill))
+      : users;
+
+    // Prioritize Pro / Recruiter profiles in Talent Pool ordering
+    const prioritized = [...filtered].sort((a, b) => {
+      if (a.openToWork !== b.openToWork) return a.openToWork ? -1 : 1;
+      const aPro = hasProAnalytics(a.plan, a.isAdmin) ? 1 : 0;
+      const bPro = hasProAnalytics(b.plan, b.isAdmin) ? 1 : 0;
+      if (aPro !== bPro) return bPro - aPro;
+      return b.score - a.score;
     });
 
     res.json({
-      data: users.map((u, i) => ({
+      data: prioritized.slice(0, 60).map((u, i) => ({
         ...publicUser({ ...u, rank: i + 1 }),
         totalContributions: u._count.contributions,
       })),
@@ -879,15 +1019,33 @@ app.get("/talent", async (req, res, next) => {
   }
 });
 
-app.post("/talent/:username/contact", requireAuth, async (req, res, next) => {
+// Recruiter outreach: requires Recruiter/Admin plan + recipient openToWork consent + persistent rate limit
+app.post("/talent/:username/contact", requireAuth, outreachLimit, async (req, res, next) => {
   try {
-    const recipient = await prisma.user.findUnique({ where: { username: req.params.username } });
+    if (req.user!.plan !== "recruiter" && !req.user!.isAdmin) {
+      throw new ApiError(
+        403,
+        "RECRUITER_PLAN_REQUIRED",
+        "An active Recruiter plan is required to send direct developer outreach.",
+      );
+    }
+    const recipient = await prisma.user.findUnique({
+      where: { username: paramStr(req.params.username) },
+    });
     if (!recipient || recipient.isBlocked || recipient.visibility === "private") {
       throw new ApiError(404, "NOT_FOUND", "Developer not found");
+    }
+    if (!recipient.openToWork) {
+      throw new ApiError(
+        403,
+        "NOT_OPEN_TO_WORK",
+        "This developer has not opted in to recruiter outreach.",
+      );
     }
     if (recipient.id === req.user!.id) {
       throw new ApiError(400, "INVALID_ACTION", "You cannot send outreach to yourself");
     }
+
     const body = z
       .object({
         company: z.string().min(2).max(100),
@@ -936,15 +1094,17 @@ app.get("/outreach/inbox", requireAuth, async (req, res, next) => {
   }
 });
 
-// Sponsored Bounties Marketplace
+// Sponsored Bounties Marketplace (manual/off-platform settlement)
 app.get("/bounties", async (req, res, next) => {
   try {
-    const status = typeof req.query.status === "string" && req.query.status !== "ALL"
-      ? req.query.status
-      : undefined;
-    const difficulty = typeof req.query.difficulty === "string" && req.query.difficulty !== "ALL"
-      ? req.query.difficulty
-      : undefined;
+    const status =
+      typeof req.query.status === "string" && req.query.status !== "ALL"
+        ? req.query.status
+        : undefined;
+    const difficulty =
+      typeof req.query.difficulty === "string" && req.query.difficulty !== "ALL"
+        ? req.query.difficulty
+        : undefined;
 
     const bounties = await prisma.bounty.findMany({
       where: {
@@ -969,12 +1129,12 @@ app.get("/bounties", async (req, res, next) => {
   }
 });
 
-app.post("/bounties", requireAuth, async (req, res, next) => {
+app.post("/bounties", requireAuth, bountyCreateLimit, async (req, res, next) => {
   try {
     const body = z
       .object({
-        repoFullName: z.string().min(3).max(120),
-        issueUrl: z.string().url(),
+        repoFullName: z.string().min(3).max(120).refine(isValidRepoFullName, "Use owner/repo format"),
+        issueUrl: httpsUrlSchema,
         title: z.string().min(4).max(160),
         description: z.string().min(10).max(1500),
         rewardAmount: z.coerce.number().int().min(5).max(50000),
@@ -985,18 +1145,37 @@ app.post("/bounties", requireAuth, async (req, res, next) => {
       })
       .parse(req.body);
 
+    const parsedIssue = parseGitHubIssueUrl(body.issueUrl);
+    if (!parsedIssue) {
+      throw new ApiError(
+        400,
+        "INVALID_ISSUE_URL",
+        "Issue URL must be a valid https://github.com/owner/repo/issues/<number> URL",
+      );
+    }
+    if (parsedIssue.repoFullName.toLowerCase() !== body.repoFullName.trim().toLowerCase()) {
+      throw new ApiError(
+        400,
+        "REPO_MISMATCH",
+        "Issue URL repository does not match Repository (owner/repo)",
+      );
+    }
+    if (body.featured && !req.user!.isAdmin) {
+      throw new ApiError(403, "FORBIDDEN", "Only administrators can feature bounties");
+    }
+
     const created = await prisma.bounty.create({
       data: {
         creatorId: req.user!.id,
-        repoFullName: body.repoFullName.trim(),
-        issueUrl: body.issueUrl.trim(),
+        repoFullName: parsedIssue.repoFullName,
+        issueUrl: parsedIssue.normalizedUrl,
         title: body.title.trim(),
         description: body.description.trim(),
         rewardAmount: body.rewardAmount,
         currency: body.currency,
         difficulty: body.difficulty,
         tags: body.tags,
-        featured: body.featured,
+        featured: req.user!.isAdmin ? body.featured : false,
       },
       include: {
         creator: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
@@ -1009,36 +1188,69 @@ app.post("/bounties", requireAuth, async (req, res, next) => {
   }
 });
 
-app.post("/bounties/:id/claim", requireAuth, async (req, res, next) => {
+app.post("/bounties/:id/claim", requireAuth, bountyClaimLimit, async (req, res, next) => {
   try {
-    const bounty = await prisma.bounty.findUnique({ where: { id: req.params.id } });
+    const bounty = await prisma.bounty.findUnique({ where: { id: paramStr(req.params.id) } });
     if (!bounty) throw new ApiError(404, "NOT_FOUND", "Bounty not found");
-    if (bounty.status === "PAID" || bounty.status === "CLOSED") {
+    if (bounty.status !== "OPEN" && bounty.status !== "IN_REVIEW") {
       throw new ApiError(400, "BOUNTY_CLOSED", "This bounty is no longer open for claims");
+    }
+    if (bounty.creatorId === req.user!.id) {
+      throw new ApiError(400, "SELF_CLAIM_NOT_ALLOWED", "You cannot claim your own bounty");
     }
 
     const body = z
       .object({
-        prUrl: z.string().url(),
+        prUrl: httpsUrlSchema,
         note: z.string().max(600).optional(),
       })
       .parse(req.body);
 
-    const claim = await prisma.bountyClaim.create({
-      data: {
-        bountyId: bounty.id,
-        claimantId: req.user!.id,
-        prUrl: body.prUrl.trim(),
-        note: body.note?.trim() || null,
-      },
-      include: {
-        claimant: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
+    const parsedPr = parseGitHubPrUrl(body.prUrl);
+    if (!parsedPr) {
+      throw new ApiError(
+        400,
+        "INVALID_PR_URL",
+        "PR URL must be a valid https://github.com/owner/repo/pull/<number> URL",
+      );
+    }
+    if (parsedPr.repoFullName.toLowerCase() !== bounty.repoFullName.toLowerCase()) {
+      throw new ApiError(
+        400,
+        "REPO_MISMATCH",
+        `Pull Request must belong to ${bounty.repoFullName}`,
+      );
+    }
+
+    const existing = await prisma.bountyClaim.findUnique({
+      where: {
+        bountyId_claimantId: {
+          bountyId: bounty.id,
+          claimantId: req.user!.id,
+        },
       },
     });
+    if (existing) {
+      throw new ApiError(409, "DUPLICATE_CLAIM", "You have already submitted a claim for this bounty");
+    }
 
-    await prisma.bounty.update({
-      where: { id: bounty.id },
-      data: { status: "IN_REVIEW" },
+    const claim = await prisma.$transaction(async (tx) => {
+      const created = await tx.bountyClaim.create({
+        data: {
+          bountyId: bounty.id,
+          claimantId: req.user!.id,
+          prUrl: parsedPr.normalizedUrl,
+          note: body.note?.trim() || null,
+        },
+        include: {
+          claimant: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
+        },
+      });
+      await tx.bounty.update({
+        where: { id: bounty.id },
+        data: { status: "IN_REVIEW" },
+      });
+      return created;
     });
 
     await prisma.notification.create({
@@ -1050,32 +1262,65 @@ app.post("/bounties/:id/claim", requireAuth, async (req, res, next) => {
     });
 
     res.status(201).json({ data: claim });
-  } catch (e) {
+  } catch (e: unknown) {
+    if ((e as { code?: string })?.code === "P2002") {
+      return next(new ApiError(409, "DUPLICATE_CLAIM", "You have already submitted a claim for this bounty"));
+    }
     next(e);
   }
 });
 
 app.patch("/bounties/claims/:claimId", requireAuth, async (req, res, next) => {
   try {
+    const claimId = paramStr(req.params.claimId);
     const claim = await prisma.bountyClaim.findUnique({
-      where: { id: req.params.claimId },
+      where: { id: claimId },
       include: { bounty: true },
     });
     if (!claim) throw new ApiError(404, "NOT_FOUND", "Claim not found");
     if (claim.bounty.creatorId !== req.user!.id && !req.user!.isAdmin) {
       throw new ApiError(403, "FORBIDDEN", "Only the bounty sponsor or admin can review this claim");
     }
+    if (claim.bounty.status === "PAID" || claim.bounty.status === "CLOSED") {
+      throw new ApiError(400, "BOUNTY_FINALIZED", "This bounty has already been settled or closed");
+    }
+    if (claim.status !== "PENDING") {
+      throw new ApiError(400, "CLAIM_ALREADY_REVIEWED", "This claim has already been reviewed");
+    }
 
     const body = z.object({ status: z.enum(["APPROVED", "REJECTED"]) }).parse(req.body);
 
-    const updated = await prisma.bountyClaim.update({
-      where: { id: claim.id },
-      data: { status: body.status },
-    });
+    const updated = await prisma.$transaction(async (tx) => {
+      const reviewed = await tx.bountyClaim.update({
+        where: { id: claim.id },
+        data: { status: body.status },
+      });
 
-    await prisma.bounty.update({
-      where: { id: claim.bountyId },
-      data: { status: body.status === "APPROVED" ? "PAID" : "OPEN" },
+      if (body.status === "APPROVED") {
+        // Close any other pending claims and settle the bounty
+        await tx.bountyClaim.updateMany({
+          where: {
+            bountyId: claim.bountyId,
+            id: { not: claim.id },
+            status: "PENDING",
+          },
+          data: { status: "REJECTED" },
+        });
+        await tx.bounty.update({
+          where: { id: claim.bountyId },
+          data: { status: "PAID" },
+        });
+      } else {
+        const remainingPending = await tx.bountyClaim.count({
+          where: { bountyId: claim.bountyId, status: "PENDING" },
+        });
+        await tx.bounty.update({
+          where: { id: claim.bountyId },
+          data: { status: remainingPending > 0 ? "IN_REVIEW" : "OPEN" },
+        });
+      }
+
+      return reviewed;
     });
 
     await prisma.notification.create({
@@ -1084,8 +1329,8 @@ app.patch("/bounties/claims/:claimId", requireAuth, async (req, res, next) => {
         type: "BOUNTY_REVIEW",
         message:
           body.status === "APPROVED"
-            ? `Your PR claim for "${claim.bounty.title}" (${claim.bounty.currency} ${claim.bounty.rewardAmount}) was approved!`
-            : `Your PR claim for "${claim.bounty.title}" needs updates and was returned to OPEN.`,
+            ? `Your PR claim for "${claim.bounty.title}" (${claim.bounty.currency} ${claim.bounty.rewardAmount}) was approved for manual off-platform payout!`
+            : `Your PR claim for "${claim.bounty.title}" was declined.`,
       },
     });
 
@@ -1095,10 +1340,9 @@ app.patch("/bounties/claims/:claimId", requireAuth, async (req, res, next) => {
   }
 });
 
-// Monetization Plans & Sponsor Inquiries
-app.post("/monetization/request", async (req, res, next) => {
+// Monetization Plan Requests (authenticated + rate-limited; manual activation only)
+app.post("/monetization/request", requireAuth, monetizationLimit, async (req, res, next) => {
   try {
-    const viewerId = req.signedCookies?.session || null;
     const body = z
       .object({
         email: z.string().email(),
@@ -1110,7 +1354,7 @@ app.post("/monetization/request", async (req, res, next) => {
 
     const created = await prisma.planRequest.create({
       data: {
-        userId: viewerId,
+        userId: req.user!.id,
         email: body.email.trim(),
         plan: body.plan,
         orgName: body.orgName?.trim() || null,
@@ -1124,7 +1368,7 @@ app.post("/monetization/request", async (req, res, next) => {
         data: admins.map((a) => ({
           userId: a.id,
           type: "MONETIZATION",
-          message: `New ${body.plan.toUpperCase()} request from ${body.email}${body.orgName ? ` (${body.orgName})` : ""}.`,
+          message: `New manual ${body.plan.toUpperCase()} request from @${req.user!.username} (${body.email})${body.orgName ? ` — ${body.orgName}` : ""}.`,
         })),
       });
     }
@@ -1179,7 +1423,7 @@ app.get("/communities/my/messages", requireAuth, async (req, res, next) => {
   }
 });
 
-app.post("/communities/my/messages", requireAuth, async (req, res, next) => {
+app.post("/communities/my/messages", requireAuth, messageLimit, async (req, res, next) => {
   try {
     const communityId = req.user!.communityId;
     if (!communityId) throw new ApiError(400, "NO_COMMUNITY", "Join a community first");
@@ -1204,12 +1448,40 @@ app.post("/communities/my/messages", requireAuth, async (req, res, next) => {
   }
 });
 
+// Community message reactions: requires membership in same community & unique per user
 app.post("/communities/messages/:id/react", requireAuth, async (req, res, next) => {
   try {
-    const updated = await prisma.communityMessage.update({
-      where: { id: req.params.id },
-      data: { reactions: { increment: 1 } },
+    const messageId = paramStr(req.params.id);
+    const msg = await prisma.communityMessage.findUnique({ where: { id: messageId } });
+    if (!msg) throw new ApiError(404, "NOT_FOUND", "Message not found");
+    if (!req.user!.communityId || req.user!.communityId !== msg.communityId) {
+      throw new ApiError(
+        403,
+        "FORBIDDEN",
+        "Only members of this community can react to its messages",
+      );
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const existing = await tx.communityMessageReaction.findUnique({
+        where: {
+          messageId_userId: { messageId, userId: req.user!.id },
+        },
+      });
+      if (existing) {
+        await tx.communityMessageReaction.delete({ where: { id: existing.id } });
+      } else {
+        await tx.communityMessageReaction.create({
+          data: { messageId, userId: req.user!.id },
+        });
+      }
+      const exactCount = await tx.communityMessageReaction.count({ where: { messageId } });
+      return tx.communityMessage.update({
+        where: { id: messageId },
+        data: { reactions: exactCount },
+      });
     });
+
     res.json({ data: updated });
   } catch (e) {
     next(e);
@@ -1218,7 +1490,7 @@ app.post("/communities/messages/:id/react", requireAuth, async (req, res, next) 
 
 app.get("/communities/:id", async (req, res, next) => {
   try {
-    const c = await prisma.community.findUnique({ where: { id: req.params.id } });
+    const c = await prisma.community.findUnique({ where: { id: paramStr(req.params.id) } });
     if (!c) throw new ApiError(404, "NOT_FOUND", "Community not found");
     res.json({ data: c });
   } catch (e) {
@@ -1229,7 +1501,7 @@ app.get("/communities/:id", async (req, res, next) => {
 app.get("/communities/:id/members", async (req, res, next) => {
   try {
     const members = await prisma.user.findMany({
-      where: { communityId: req.params.id, isBlocked: false, visibility: "public" },
+      where: { communityId: paramStr(req.params.id), isBlocked: false, visibility: "public" },
       include: { community: true },
       orderBy: { score: "desc" },
       take: 100,
@@ -1260,7 +1532,7 @@ app.post("/communities", requireAuth, requireAdmin, validate(communityBody), asy
 app.patch("/communities/:id", requireAuth, requireAdmin, validate(communityBody), async (req, res, next) => {
   try {
     res.json({
-      data: await prisma.community.update({ where: { id: req.params.id }, data: req.body }),
+      data: await prisma.community.update({ where: { id: paramStr(req.params.id) }, data: req.body }),
     });
   } catch (e) {
     next(e);
@@ -1269,7 +1541,7 @@ app.patch("/communities/:id", requireAuth, requireAdmin, validate(communityBody)
 
 app.delete("/communities/:id", requireAuth, requireAdmin, async (req, res, next) => {
   try {
-    await prisma.community.delete({ where: { id: req.params.id } });
+    await prisma.community.delete({ where: { id: paramStr(req.params.id) } });
     res.status(204).end();
   } catch (e) {
     next(e);
@@ -1294,7 +1566,7 @@ app.get("/notifications", requireAuth, validate(querySchema), async (req, res) =
 app.patch("/notifications/:id/read", requireAuth, async (req, res, next) => {
   try {
     const n = await prisma.notification.updateMany({
-      where: { id: req.params.id, userId: req.user!.id },
+      where: { id: paramStr(req.params.id), userId: req.user!.id },
       data: { isRead: true },
     });
     if (!n.count) throw new ApiError(404, "NOT_FOUND", "Notification not found");
@@ -1355,7 +1627,7 @@ app.patch("/admin/users/:id/plan", requireAuth, requireAdmin, async (req, res, n
   try {
     const body = z.object({ plan: z.enum(["free", "pro", "recruiter"]) }).parse(req.body);
     const updated = await prisma.user.update({
-      where: { id: req.params.id },
+      where: { id: paramStr(req.params.id) },
       data: { plan: body.plan },
     });
     res.json({ data: publicUser(updated) });
@@ -1377,7 +1649,7 @@ app.patch("/admin/plan-requests/:id", requireAuth, requireAdmin, async (req, res
   try {
     const body = z.object({ status: z.enum(["APPROVED", "DISMISSED"]) }).parse(req.body);
     const reqRecord = await prisma.planRequest.update({
-      where: { id: req.params.id },
+      where: { id: paramStr(req.params.id) },
       data: { status: body.status },
     });
     if (body.status === "APPROVED" && reqRecord.userId && (reqRecord.plan === "pro" || reqRecord.plan === "recruiter")) {
@@ -1400,7 +1672,7 @@ for (const [path, isBlocked] of [
     try {
       res.json({
         data: await prisma.user.update({
-          where: { id: req.params.id },
+          where: { id: paramStr(req.params.id) },
           data: { isBlocked },
         }),
       });
@@ -1435,7 +1707,11 @@ app.put("/admin/scoring-rules", requireAuth, requireAdmin, async (req, res, next
             },
           },
           update: { points: r.points },
-          create: r,
+          create: {
+            contributionType: r.contributionType,
+            status: r.status,
+            points: r.points,
+          },
         }),
       ),
     );
@@ -1453,22 +1729,33 @@ app.patch("/admin/reports/:id/:action", requireAuth, requireAdmin, (_q, res) =>
   res.status(204).end(),
 );
 
-app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  if (error instanceof ApiError) {
-    return res.status(error.status).json({ error: { code: error.code, message: error.message } });
-  }
-  console.error(error);
-  res.status(500).json({
-    error: {
-      code: "INTERNAL_ERROR",
-      message:
-        process.env.NODE_ENV === "production"
-          ? "Unexpected server error"
-          : error instanceof Error
-            ? error.message
-            : "Unexpected server error",
-    },
-  });
-});
+app.use(
+  (error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    if (error instanceof ApiError) {
+      return res.status(error.status).json({ error: { code: error.code, message: error.message } });
+    }
+    if (error instanceof ZodError) {
+      return res.status(400).json({
+        error: {
+          code: "VALIDATION_ERROR",
+          message: error.issues[0]?.message || "Invalid request",
+          fields: error.flatten().fieldErrors,
+        },
+      });
+    }
+    console.error(error);
+    res.status(500).json({
+      error: {
+        code: "INTERNAL_ERROR",
+        message:
+          process.env.NODE_ENV === "production"
+            ? "Unexpected server error"
+            : error instanceof Error
+              ? error.message
+              : "Unexpected server error",
+      },
+    });
+  },
+);
 
 export default app;

@@ -24,7 +24,7 @@ export type User = {
   openToWork: boolean;
   sponsorUrl?: string | null;
   plan: "free" | "pro" | "recruiter" | string;
-  profileViews: number;
+  profileViews: number | null;
   mergedPrs?: number;
   totalContributions?: number;
   weeklyStreak?: number;
@@ -90,7 +90,7 @@ export type SummaryData = {
   lastSyncedAt: string | null;
   unreadNotifications: number;
   outreachCount: number;
-  profileViews: number;
+  profileViews: number | null;
   topRepos: Array<{ name: string; points: number }>;
   heatmap: number[];
   trend: Array<{ week: string; score: number }>;
@@ -212,6 +212,22 @@ export type PlanRequestItem = {
   user?: { username: string } | null;
 };
 
+export function safeHref(url?: string | null): string {
+  if (!url) return "#";
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : "#";
+  } catch {
+    return "#";
+  }
+}
+
+export function extractApiError(err: unknown, fallback: string): string {
+  const msg = (err as { response?: { data?: { error?: { message?: string } } } })?.response?.data
+    ?.error?.message;
+  return msg || fallback;
+}
+
 const http = axios.create({
   baseURL: "/api",
   withCredentials: true,
@@ -221,7 +237,7 @@ const mapContribution = (c: any): Contribution => ({
   id: c.id,
   userId: c.userId,
   repoName: c.repository?.fullName || "external/repo",
-  repoUrl: c.url || c.repository?.url || "#",
+  repoUrl: safeHref(c.url || c.repository?.url),
   type: c.type === "PULL_REQUEST" ? "PR" : c.type,
   status: c.status,
   title: c.title,
@@ -258,9 +274,20 @@ export const api = {
     const res = await http.get("/quests");
     return res.data.data || [];
   },
-  goodFirstIssues: async (language = "All"): Promise<{ issues: GoodFirstIssue[]; rateLimited?: boolean }> => {
-    const res = await http.get("/discover/issues", { params: { language } });
-    return { issues: res.data.data || [], rateLimited: Boolean(res.data.rateLimited) };
+  goodFirstIssues: async (
+    language = "All",
+    page = 1,
+  ): Promise<{
+    issues: GoodFirstIssue[];
+    meta: { page: number; totalCount: number; hasMore: boolean };
+    rateLimited?: boolean;
+  }> => {
+    const res = await http.get("/discover/issues", { params: { language, page } });
+    return {
+      issues: res.data.data || [],
+      meta: res.data.meta || { page, totalCount: 0, hasMore: false },
+      rateLimited: Boolean(res.data.rateLimited),
+    };
   },
   bounties: async (opts?: { status?: string; difficulty?: string }): Promise<Bounty[]> => {
     const res = await http.get("/bounties", { params: opts });

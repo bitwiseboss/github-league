@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -21,7 +21,7 @@ import {
   Users,
   Zap,
 } from "lucide-react";
-import { api, useAuth, useData, type Bounty } from "../state/auth";
+import { api, extractApiError, safeHref, useAuth, useData, type Bounty } from "../state/auth";
 import { Pill, Skeleton, useToast } from "../components/ui";
 
 const LANGUAGES = ["All", "TypeScript", "JavaScript", "Python", "C++", "Go", "Rust", "Java"];
@@ -29,9 +29,11 @@ const LANGUAGES = ["All", "TypeScript", "JavaScript", "Python", "C++", "Go", "Ru
 export function DiscoverPage() {
   const { user } = useAuth();
   const [lang, setLang] = useState("All");
+  const [pageNum, setPageNum] = useState(1);
+
   const { data: issueData, isLoading: issuesLoading, refetch } = useData(
-    ["good-first-issues", lang],
-    () => api.goodFirstIssues(lang),
+    ["good-first-issues", lang, pageNum],
+    () => api.goodFirstIssues(lang, pageNum),
   );
   const { data: quests = [], isLoading: questsLoading } = useData(
     ["quests", user?.id],
@@ -64,7 +66,7 @@ export function DiscoverPage() {
             <div>
               <h2>Active Quests</h2>
               <p>
-                {completedQuests} of {quests.length} completed — inspired by Quira-style progression.
+                {completedQuests} of {quests.length} completed — verified from your synced database activity.
               </p>
             </div>
             <Pill>
@@ -109,7 +111,14 @@ export function DiscoverPage() {
       <div className="filter-bar">
         <div className="segmented" style={{ flexWrap: "wrap" }}>
           {LANGUAGES.map((l) => (
-            <button key={l} className={lang === l ? "active" : ""} onClick={() => setLang(l)}>
+            <button
+              key={l}
+              className={lang === l ? "active" : ""}
+              onClick={() => {
+                setLang(l);
+                setPageNum(1);
+              }}
+            >
               {l}
             </button>
           ))}
@@ -134,31 +143,44 @@ export function DiscoverPage() {
           )}
         </div>
       ) : issueData?.issues?.length ? (
-        <div className="issue-grid">
-          {issueData.issues.map((issue) => (
-            <a
-              href={issue.url}
-              target="_blank"
-              rel="noreferrer"
-              className="issue-card"
-              key={issue.id}
-            >
-              <div className="issue-top">
-                <span className="repo-pill">{issue.repoName}</span>
-                <ExternalLink size={14} />
-              </div>
-              <h3>{issue.title}</h3>
-              <div className="issue-tags">
-                {issue.labels.map((lbl) => (
-                  <Pill key={lbl}>{lbl}</Pill>
-                ))}
-              </div>
-              <small>
-                #{issue.number} · {issue.comments} comments · Updated {issue.updatedAt}
-              </small>
-            </a>
-          ))}
-        </div>
+        <>
+          <div className="issue-grid">
+            {issueData.issues.map((issue) => (
+              <a
+                href={safeHref(issue.url)}
+                target="_blank"
+                rel="noreferrer"
+                className="issue-card"
+                key={issue.id}
+              >
+                <div className="issue-top">
+                  <span className="repo-pill">{issue.repoName}</span>
+                  <ExternalLink size={14} />
+                </div>
+                <h3>{issue.title}</h3>
+                <div className="issue-tags">
+                  {issue.labels.map((lbl) => (
+                    <Pill key={lbl}>{lbl}</Pill>
+                  ))}
+                </div>
+                <small>
+                  #{issue.number} · {issue.comments} comments · Updated {issue.updatedAt}
+                </small>
+              </a>
+            ))}
+          </div>
+          <div className="pagination">
+            <button disabled={pageNum <= 1} onClick={() => setPageNum((p) => p - 1)}>
+              ← Previous
+            </button>
+            <span>
+              Page {issueData.meta.page} ({issueData.meta.totalCount} indexed)
+            </span>
+            <button disabled={!issueData.meta.hasMore} onClick={() => setPageNum((p) => p + 1)}>
+              Next →
+            </button>
+          </div>
+        </>
       ) : (
         <div className="empty-state">No open good-first-issues returned for this filter.</div>
       )}
@@ -175,7 +197,6 @@ export function BountiesPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [claiming, setClaiming] = useState<Bounty | null>(null);
 
-  // Create form state
   const [repoFullName, setRepoFullName] = useState("");
   const [issueUrl, setIssueUrl] = useState("");
   const [title, setTitle] = useState("");
@@ -186,7 +207,6 @@ export function BountiesPage() {
   const [tagsText, setTagsText] = useState("TypeScript, Bugfix");
   const [submitting, setSubmitting] = useState(false);
 
-  // Claim form state
   const [prUrl, setPrUrl] = useState("");
   const [claimNote, setClaimNote] = useState("");
 
@@ -220,9 +240,11 @@ export function BountiesPage() {
       setIssueUrl("");
       setTitle("");
       setDescription("");
-      toast.show("Bounty published to the marketplace!");
-    } catch {
-      toast.show("Check your fields (valid GitHub issue URL & min reward 5 required).");
+      toast.show("Bounty published (manual off-platform payout).");
+    } catch (err) {
+      toast.show(
+        extractApiError(err, "Check fields (valid GitHub issue URL & matching owner/repo required)."),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -239,17 +261,25 @@ export function BountiesPage() {
       setPrUrl("");
       setClaimNote("");
       toast.show("PR claim submitted — sponsor notified!");
-    } catch {
-      toast.show("Enter a valid Pull Request URL.");
+    } catch (err) {
+      toast.show(extractApiError(err, "Enter a valid GitHub Pull Request URL for this repo."));
     } finally {
       setSubmitting(false);
     }
   };
 
   const reviewClaim = async (claimId: string, decision: "APPROVED" | "REJECTED") => {
-    await api.reviewBountyClaim(claimId, decision);
-    await queryClient.invalidateQueries({ queryKey: ["bounties"] });
-    toast.show(decision === "APPROVED" ? "Bounty approved and marked PAID!" : "Claim returned for updates.");
+    try {
+      await api.reviewBountyClaim(claimId, decision);
+      await queryClient.invalidateQueries({ queryKey: ["bounties"] });
+      toast.show(
+        decision === "APPROVED"
+          ? "Claim approved! Settle payout directly off-platform with the contributor."
+          : "Claim declined.",
+      );
+    } catch (err) {
+      toast.show(extractApiError(err, "Could not update claim status."));
+    }
   };
 
   return (
@@ -261,8 +291,8 @@ export function BountiesPage() {
           </Pill>
           <h1>Get rewarded for shipping PRs.</h1>
           <p>
-            Maintainers and companies attach real rewards to GitHub issues (Algora-style).
-            Solve the issue, link your PR, and earn payouts + league points.
+            Maintainers and companies attach rewards to real GitHub issues. Payouts are currently
+            confirmed manually and settled off-platform until automated escrow is enabled.
           </p>
         </div>
         {user ? (
@@ -274,6 +304,13 @@ export function BountiesPage() {
             <Github size={16} /> Sign in to post or claim
           </Link>
         )}
+      </div>
+
+      <div className="manual-banner">
+        <strong>Manual Payout Mode:</strong> Approving a PR marks the bounty as{" "}
+        <code>PAID</code> (confirmed) and notifies the contributor. Direct payment/escrow (Stripe
+        Connect / Razorpay) is not automated yet — sponsors settle rewards directly with the winning
+        contributor.
       </div>
 
       {showCreate && (
@@ -354,14 +391,15 @@ export function BountiesPage() {
             <input value={tagsText} onChange={(e) => setTagsText(e.target.value)} />
           </label>
           <div className="auth-note">
-            <Sparkles size={15} /> Transparent monetization: Developer receives{" "}
+            <Sparkles size={15} /> Planned fee model: Contributor reward{" "}
             <b>
               {currency} {rewardNum}
             </b>{" "}
-            · GitHub League 5% platform fee:{" "}
+            · Planned 5% platform fee:{" "}
             <b>
               {currency} {platformFee}
-            </b>
+            </b>{" "}
+            (settled manually / off-platform)
           </div>
           <button className="button dark" disabled={submitting}>
             {submitting ? <Loader2 className="spin" /> : <Plus size={16} />} Publish Bounty
@@ -373,7 +411,7 @@ export function BountiesPage() {
         <div className="segmented">
           {["ALL", "OPEN", "IN_REVIEW", "PAID"].map((s) => (
             <button key={s} className={status === s ? "active" : ""} onClick={() => setStatus(s)}>
-              {s.replace("_", " ")}
+              {s === "PAID" ? "SETTLED" : s.replace("_", " ")}
             </button>
           ))}
         </div>
@@ -398,12 +436,21 @@ export function BountiesPage() {
       ) : list.length ? (
         <div className="bounty-grid">
           {list.map((b) => {
-            const isCreator = user && (user.id === b.creatorId || user.isAdmin);
+            const isCreator = Boolean(user && user.id === b.creatorId);
+            const canReview = Boolean(user && (user.id === b.creatorId || user.isAdmin));
+            const alreadyClaimed = Boolean(user && b.claims.some((c) => c.claimantId === user.id));
+            const canClaim = Boolean(
+              user &&
+                !isCreator &&
+                !alreadyClaimed &&
+                (b.status === "OPEN" || b.status === "IN_REVIEW"),
+            );
+
             return (
               <article className="bounty-card" key={b.id}>
                 <div className="bounty-head">
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <Pill>{b.status.replace("_", " ")}</Pill>
+                    <Pill>{b.status === "PAID" ? "MANUAL PAYOUT CONFIRMED" : b.status.replace("_", " ")}</Pill>
                     <Pill>{b.difficulty}</Pill>
                   </div>
                   <strong className="bounty-reward">
@@ -412,7 +459,7 @@ export function BountiesPage() {
                   </strong>
                 </div>
                 <h3>{b.title}</h3>
-                <a href={b.issueUrl} target="_blank" rel="noreferrer" className="repo-link">
+                <a href={safeHref(b.issueUrl)} target="_blank" rel="noreferrer" className="repo-link">
                   {b.repoFullName} <ArrowUpRight size={14} />
                 </a>
                 <p>{b.description}</p>
@@ -428,14 +475,15 @@ export function BountiesPage() {
                     <img src={b.creator.avatarUrl} alt={b.creator.username} />@{b.creator.username}
                   </span>
                   <div style={{ display: "flex", gap: 8 }}>
-                    <a href={b.issueUrl} target="_blank" rel="noreferrer" className="button ghost small">
+                    <a href={safeHref(b.issueUrl)} target="_blank" rel="noreferrer" className="button ghost small">
                       View Issue
                     </a>
-                    {user && (b.status === "OPEN" || b.status === "IN_REVIEW") && (
+                    {canClaim && (
                       <button className="button dark small" onClick={() => setClaiming(b)}>
                         <GitPullRequest size={14} /> Submit PR
                       </button>
                     )}
+                    {alreadyClaimed && <Pill>Claim submitted</Pill>}
                   </div>
                 </div>
                 {b.claims.length > 0 && (
@@ -443,12 +491,14 @@ export function BountiesPage() {
                     <small>Submitted PR claims ({b.claims.length})</small>
                     {b.claims.map((c) => (
                       <div className="claim-row" key={c.id}>
-                        <a href={c.prUrl} target="_blank" rel="noreferrer">
+                        <a href={safeHref(c.prUrl)} target="_blank" rel="noreferrer">
                           @{c.claimant.username} — {c.status} <ExternalLink size={12} />
                         </a>
-                        {isCreator && c.status === "PENDING" && (
+                        {canReview && c.status === "PENDING" && b.status !== "PAID" && (
                           <div className="claim-actions">
-                            <button onClick={() => reviewClaim(c.id, "APPROVED")}>Approve</button>
+                            <button onClick={() => reviewClaim(c.id, "APPROVED")}>
+                              Approve (Manual)
+                            </button>
                             <button onClick={() => reviewClaim(c.id, "REJECTED")}>Reject</button>
                           </div>
                         )}
@@ -471,12 +521,12 @@ export function BountiesPage() {
           <form className="modal" style={{ width: "min(460px, 92vw)" }} onSubmit={submitClaim}>
             <h3>Claim: {claiming.title}</h3>
             <label style={{ display: "grid", gap: 6, fontSize: 13 }}>
-              Pull Request URL
+              GitHub Pull Request URL ({claiming.repoFullName})
               <input
                 type="url"
                 value={prUrl}
                 onChange={(e) => setPrUrl(e.target.value)}
-                placeholder="https://github.com/owner/repo/pull/42"
+                placeholder={`https://github.com/${claiming.repoFullName}/pull/42`}
                 required
               />
             </label>
@@ -526,6 +576,8 @@ export function TalentPage() {
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
 
+  const canSendOutreach = Boolean(user && (user.plan === "recruiter" || user.isAdmin));
+
   const { data: candidates = [], isLoading } = useData(
     ["talent", search, skill, openOnly, minScore],
     () => api.talent({ search, skill, openToWork: openOnly, minScore }),
@@ -548,8 +600,8 @@ export function TalentPage() {
       setCompensation("");
       setMessage("");
       toast.show(`Opportunity sent to @${contactTarget.username}!`);
-    } catch {
-      toast.show("Please enter company, role, and a message (min 10 chars).");
+    } catch (err) {
+      toast.show(extractApiError(err, "Could not send outreach message."));
     } finally {
       setSending(false);
     }
@@ -564,8 +616,8 @@ export function TalentPage() {
           </Pill>
           <h1>Hire developers by Proof-of-Work.</h1>
           <p>
-            Every developer here is verified via GitHub OAuth with real external PRs, issues,
-            and code reviews — no fake resume claims.
+            Every developer here is verified via GitHub OAuth with real external PRs, issues, and
+            code reviews. Only developers who enable <b>Open to Work</b> can receive outreach.
           </p>
         </div>
         {user ? (
@@ -592,7 +644,7 @@ export function TalentPage() {
           style={{ border: "1px solid #dce4df", borderRadius: 9, padding: 11, fontSize: 13 }}
           value={skill}
           onChange={(e) => setSkill(e.target.value)}
-          placeholder="Exact skill (e.g. React, C++)"
+          placeholder="Skill (e.g. React, C++)"
         />
         <select value={minScore} onChange={(e) => setMinScore(Number(e.target.value))}>
           <option value={0}>Any score</option>
@@ -636,15 +688,21 @@ export function TalentPage() {
                 <span>
                   <Zap size={14} /> {dev.score.toLocaleString()} pts · {dev.totalContributions} synced
                 </span>
-                {user && user.username !== dev.username ? (
-                  <button
-                    className="button dark"
-                    onClick={() =>
-                      setContactTarget({ username: dev.username, displayName: dev.displayName })
-                    }
-                  >
-                    <Send size={13} /> Contact
-                  </button>
+                {user && user.username !== dev.username && dev.openToWork ? (
+                  canSendOutreach ? (
+                    <button
+                      className="button dark"
+                      onClick={() =>
+                        setContactTarget({ username: dev.username, displayName: dev.displayName })
+                      }
+                    >
+                      <Send size={13} /> Contact
+                    </button>
+                  ) : (
+                    <Link className="button ghost" to="/pricing">
+                      Recruiter Plan
+                    </Link>
+                  )
                 ) : (
                   <Link className="button ghost" to={"/u/" + dev.username}>
                     Profile
@@ -709,6 +767,7 @@ export function TalentPage() {
 
 export function PricingPage() {
   const { user } = useAuth();
+  const nav = useNavigate();
   const toast = useToast();
   const [selectedPlan, setSelectedPlan] = useState<"pro" | "recruiter" | "sponsor">("pro");
   const [email, setEmail] = useState("");
@@ -716,6 +775,12 @@ export function PricingPage() {
   const [notes, setNotes] = useState("");
   const [submitted, setSubmitted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  const selectAndScroll = (plan: "pro" | "recruiter" | "sponsor") => {
+    setSelectedPlan(plan);
+    setSubmitted(false);
+    document.getElementById("plan-request-form")?.scrollIntoView({ behavior: "smooth" });
+  };
 
   const submitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -728,9 +793,9 @@ export function PricingPage() {
         notes,
       });
       setSubmitted(true);
-      toast.show("Request saved! We will follow up via email.");
-    } catch {
-      toast.show("Please enter a valid email address.");
+      toast.show("Manual upgrade request saved! Admin review pending.");
+    } catch (err) {
+      toast.show(extractApiError(err, "Please sign in and enter a valid email address."));
     } finally {
       setSubmitting(false);
     }
@@ -748,53 +813,53 @@ export function PricingPage() {
         "Embeddable GitHub README SVG Proof-of-Work badge",
         "Claim open-source bounties & complete quests",
       ],
-      cta: "Get started free",
-      action: () => (window.location.href = user ? "/dashboard" : "/login"),
+      cta: user ? "Go to Dashboard" : "Get started free",
+      action: () => nav(user ? "/dashboard" : "/login"),
       highlight: false,
     },
     {
       name: "Developer Pro",
       price: "$7",
-      period: "/ month",
-      tagline: "Stand out to recruiters & sponsors",
+      period: "/ month (manual)",
+      tagline: "Stand out to recruiters & unlock analytics",
       features: [
         "Everything in Free + PRO profile badge",
         "Priority placement in the Verified Talent Pool",
-        "Profile visitor & recruiter view analytics",
-        "Verified Proof-of-Work certificate & custom headline",
+        "Unlock profile visitor count analytics",
+        "Custom headline & verified Proof-of-Work highlights",
       ],
-      cta: "Request Pro Access",
-      action: () => setSelectedPlan("pro"),
+      cta: "Request Pro Activation",
+      action: () => selectAndScroll("pro"),
       highlight: true,
     },
     {
       name: "Bounty Sponsors",
       price: "5%",
-      period: "per paid bounty",
-      tagline: "Like Algora & Polar — pay only on merged work",
+      period: "planned fee (manual)",
+      tagline: "Attach rewards to issues — manual settlement",
       features: [
         "Attach cash rewards to any GitHub issue",
-        "Automatic PR claim notifications & verification",
-        "Featured placement on the Bounties & Explore feeds",
-        "Attract hungry student & OSS builders fast",
+        "Automatic PR claim notifications & status tracking",
+        "Featured placement (admin verified)",
+        "Off-platform direct payout confirmation",
       ],
-      cta: "Sponsor a Bounty",
-      action: () => (window.location.href = "/bounties"),
+      cta: "Browse or Post Bounties",
+      action: () => nav("/bounties"),
       highlight: false,
     },
     {
       name: "Recruiter & Campus",
       price: "$49",
-      period: "/ month",
-      tagline: "Hire pre-vetted engineers by real merged PRs",
+      period: "/ month (manual)",
+      tagline: "Unlock direct outreach to Open-to-Work builders",
       features: [
-        "Unlimited filters by skills, score & Open-to-Work",
-        "Direct structured outreach to developer inboxes",
-        "Verified contribution audit (self-owned repos excluded)",
+        "Direct structured outreach to consenting developers",
+        "Filter by verified score, skills & Open-to-Work",
+        "Self-owned repos excluded from candidate scores",
         "Sponsored college hackathons & quests",
       ],
       cta: "Request Recruiter Seat",
-      action: () => setSelectedPlan("recruiter"),
+      action: () => selectAndScroll("recruiter"),
       highlight: false,
     },
   ];
@@ -808,8 +873,9 @@ export function PricingPage() {
           </Pill>
           <h1>Built for developers, funded by hiring &amp; bounties.</h1>
           <p>
-            Free for open-source builders forever. Monetize through B2B recruiting,
-            5% sponsored bounty fees, and optional Developer Pro upgrades.
+            Free for open-source builders forever. Paid Pro &amp; Recruiter plans are currently
+            activated manually by an administrator after request review (automated Stripe/Razorpay
+            checkout is not connected yet).
           </p>
         </div>
       </div>
@@ -841,15 +907,24 @@ export function PricingPage() {
         ))}
       </div>
 
-      <div className="form-card" style={{ marginTop: 36 }}>
-        <h3>Activate Pro, Recruiter Seat, or Sponsor a Hackathon</h3>
+      <div id="plan-request-form" className="form-card" style={{ marginTop: 36 }}>
+        <h3>Request Manual Plan Activation or Sponsorship</h3>
         <p style={{ color: "#667085", fontSize: 13, margin: 0 }}>
-          Submit your details below — requests are saved directly to your GitHub League database and
-          can be approved in the Admin Console (or connected to Stripe/Razorpay Checkout anytime).
+          No card is charged here. Requests are stored in Postgres for manual admin approval in{" "}
+          <code>/admin/reports</code> until Stripe or Razorpay billing is integrated.
         </p>
-        {submitted ? (
+        {!user ? (
+          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+            <Link className="button dark" to="/login">
+              <Github size={16} /> Sign in with GitHub to submit request
+            </Link>
+            <small style={{ color: "#667085" }}>
+              Authentication is required to link your plan and prevent spam.
+            </small>
+          </div>
+        ) : submitted ? (
           <div className="success">
-            <Check /> Your {selectedPlan.toUpperCase()} request has been recorded!
+            <Check /> Your {selectedPlan.toUpperCase()} request has been recorded for manual review!
           </div>
         ) : (
           <form onSubmit={submitRequest} style={{ display: "grid", gap: 14 }}>
@@ -862,9 +937,9 @@ export function PricingPage() {
                     setSelectedPlan(e.target.value as "pro" | "recruiter" | "sponsor")
                   }
                 >
-                  <option value="pro">Developer Pro ($7/mo)</option>
-                  <option value="recruiter">Recruiter &amp; Hiring ($49/mo)</option>
-                  <option value="sponsor">Bounty / Quest Sponsor (5% fee)</option>
+                  <option value="pro">Developer Pro ($7/mo — Manual)</option>
+                  <option value="recruiter">Recruiter &amp; Hiring ($49/mo — Manual)</option>
+                  <option value="sponsor">Bounty / Quest Sponsor (5% planned fee)</option>
                 </select>
               </label>
               <label>
@@ -896,7 +971,7 @@ export function PricingPage() {
               />
             </label>
             <button className="button dark" disabled={submitting}>
-              {submitting ? <Loader2 className="spin" /> : <Users size={16} />} Submit Request
+              {submitting ? <Loader2 className="spin" /> : <Users size={16} />} Submit Manual Request
             </button>
           </form>
         )}
