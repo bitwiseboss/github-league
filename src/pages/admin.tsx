@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bell, Check, DollarSign, Github, LayoutDashboard, LogOut, Shield, Users, Zap } from "lucide-react";
+import { Bell, Check, DollarSign, Github, LayoutDashboard, LogOut, Users, Zap } from "lucide-react";
 import { api, useAuth, useData, type Community, type Entry, type ScoringRule } from "../state/auth";
 import { Pill, useToast } from "../components/ui";
 import { Modal } from "./member";
@@ -228,12 +228,9 @@ export function UsersPage() {
 
 export function Scoring() {
   const { data: serverRules = [] } = useData("scoring-rules", api.adminScoringRules);
-  const [rules, setRules] = useState<ScoringRule[]>([]);
+  const [draftRules, setDraftRules] = useState<ScoringRule[] | null>(null);
+  const rules = draftRules ?? serverRules;
   const toast = useToast();
-
-  useEffect(() => {
-    if (serverRules.length) setRules(serverRules);
-  }, [serverRules]);
 
   const save = async () => {
     await api.adminSaveScoringRules(
@@ -243,6 +240,7 @@ export function Scoring() {
         points: r.points,
       })),
     );
+    setDraftRules(null);
     toast.show("Scoring rules saved");
   };
 
@@ -262,7 +260,7 @@ export function Scoring() {
               type="number"
               value={r.points}
               onChange={(e) =>
-                setRules(
+                setDraftRules(
                   rules.map((x, j) => (j === i ? { ...x, points: Number(e.target.value) } : x)),
                 )
               }

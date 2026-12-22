@@ -55,6 +55,18 @@ class ApiError extends Error {
 const paramStr = (value: string | string[] | undefined): string =>
   Array.isArray(value) ? value[0] || "" : value || "";
 
+const asyncHandler =
+  (
+    fn: (
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction,
+    ) => Promise<unknown>,
+  ): express.RequestHandler =>
+  (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+
 const validate =
   (schema: ZodTypeAny) =>
   (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -268,7 +280,7 @@ const isSecureCookie = (req: express.Request) =>
 app.get("/health", (_q, r) => r.json({ data: { status: "ok" } }));
 
 // Embeddable SVG Proof-of-Work Badge for GitHub Profile READMEs
-app.get("/badge/:username.svg", async (req, res) => {
+app.get("/badge/:username.svg", asyncHandler(async (req, res) => {
   const username = paramStr(req.params.username).trim();
   const u = await prisma.user.findUnique({
     where: { username },
@@ -325,7 +337,7 @@ app.get("/badge/:username.svg", async (req, res) => {
       </g>
     </svg>`,
   );
-});
+}));
 
 app.get("/auth/github", authLimit, (req, res) => {
   if (!GITHUB_CLIENT_ID) {
@@ -438,14 +450,14 @@ app.get("/auth/github/callback", authLimit, async (req, res) => {
   }
 });
 
-app.get("/auth/me", requireAuth, async (req, res) => {
+app.get("/auth/me", requireAuth, asyncHandler(async (req, res) => {
   const u = await prisma.user.findUniqueOrThrow({
     where: { id: req.user!.id },
     include: { community: true },
   });
   const rank = (await prisma.user.count({ where: { score: { gt: u.score }, isBlocked: false } })) + 1;
   res.json({ data: publicUser({ ...u, rank }) });
-});
+}));
 
 app.post("/auth/logout", (_req, res) => {
   res.clearCookie("session");
@@ -467,14 +479,14 @@ app.post("/sync/me", requireAuth, syncLimit, async (req, res, next) => {
   }
 });
 
-app.get("/sync/status", requireAuth, async (req, res) => {
+app.get("/sync/status", requireAuth, asyncHandler(async (req, res) => {
   res.json({
     data: await prisma.syncLog.findFirst({
       where: { userId: req.user!.id },
       orderBy: { startedAt: "desc" },
     }),
   });
-});
+}));
 
 app.get("/github/repos", requireAuth, async (req, res, next) => {
   try {
@@ -699,7 +711,7 @@ app.get("/me/summary", requireAuth, async (req, res, next) => {
   }
 });
 
-app.get("/me/contributions", requireAuth, validate(querySchema), async (req, res) => {
+app.get("/me/contributions", requireAuth, validate(querySchema), asyncHandler(async (req, res) => {
   const { page: pn, pageSize } = page(req.query);
   const where = { userId: req.user!.id };
   const [data, total] = await Promise.all([
@@ -713,7 +725,7 @@ app.get("/me/contributions", requireAuth, validate(querySchema), async (req, res
     prisma.contribution.count({ where }),
   ]);
   res.json(envelope(data, total, { page: pn, pageSize }));
-});
+}));
 
 app.post("/users/me/community", requireAuth, async (req, res, next) => {
   try {
@@ -848,41 +860,40 @@ app.get("/users/by-username/:username", async (req, res, next) => {
   }
 });
 
-app.get("/users/:id", async (req, res, next) => {
-  try {
-    const u = await prisma.user.findUnique({
-      where: { id: paramStr(req.params.id) },
-      include: { community: true },
-    });
-    if (!u || u.isBlocked || u.visibility === "private") {
-      throw new ApiError(404, "NOT_FOUND", "User not found");
-    }
-    const rank = (await prisma.user.count({ where: { score: { gt: u.score }, isBlocked: false } })) + 1;
-    res.json({ data: publicUser({ ...u, rank }) });
-  } catch (e) {
-    next(e);
+app.get("/users/:id", asyncHandler(async (req, res) => {
+  const viewerId = req.signedCookies?.session ? String(req.signedCookies.session) : undefined;
+  const u = await prisma.user.findUnique({
+    where: { id: paramStr(req.params.id) },
+    include: { community: true },
+  });
+  if (!u || u.isBlocked || (u.visibility === "private" && u.id !== viewerId)) {
+    throw new ApiError(404, "NOT_FOUND", "User not found");
   }
-});
+  const rank = (await prisma.user.count({ where: { score: { gt: u.score }, isBlocked: false } })) + 1;
+  res.json({ data: publicUser({ ...u, rank }) });
+}));
 
-app.get("/users/:id/contributions", validate(querySchema), async (req, res, next) => {
-  try {
-    const { page: pn, pageSize } = page(req.query);
-    const where = { userId: paramStr(req.params.id) };
-    const [data, total] = await Promise.all([
-      prisma.contribution.findMany({
-        where,
-        include: { repository: true },
-        skip: (pn - 1) * pageSize,
-        take: pageSize,
-        orderBy: { createdAt: "desc" },
-      }),
-      prisma.contribution.count({ where }),
-    ]);
-    res.json(envelope(data, total, { page: pn, pageSize }));
-  } catch (e) {
-    next(e);
+app.get("/users/:id/contributions", validate(querySchema), asyncHandler(async (req, res) => {
+  const viewerId = req.signedCookies?.session ? String(req.signedCookies.session) : undefined;
+  const targetId = paramStr(req.params.id);
+  const targetUser = await prisma.user.findUnique({ where: { id: targetId } });
+  if (!targetUser || targetUser.isBlocked || (targetUser.visibility === "private" && targetUser.id !== viewerId)) {
+    throw new ApiError(404, "NOT_FOUND", "User not found");
   }
-});
+  const { page: pn, pageSize } = page(req.query);
+  const where = { userId: targetId };
+  const [data, total] = await Promise.all([
+    prisma.contribution.findMany({
+      where,
+      include: { repository: true },
+      skip: (pn - 1) * pageSize,
+      take: pageSize,
+      orderBy: { createdAt: "desc" },
+    }),
+    prisma.contribution.count({ where }),
+  ]);
+  res.json(envelope(data, total, { page: pn, pageSize }));
+}));
 
 app.patch("/users/me", requireAuth, async (req, res, next) => {
   try {
@@ -1235,7 +1246,14 @@ app.post("/bounties/:id/claim", requireAuth, bountyClaimLimit, async (req, res, 
     }
 
     const claim = await prisma.$transaction(async (tx) => {
-      const created = await tx.bountyClaim.create({
+      const bountyLock = await tx.bounty.updateMany({
+        where: { id: bounty.id, status: { in: ["OPEN", "IN_REVIEW"] } },
+        data: { status: "IN_REVIEW" },
+      });
+      if (bountyLock.count !== 1) {
+        throw new ApiError(409, "BOUNTY_CLOSED", "This bounty is no longer open for claims");
+      }
+      return tx.bountyClaim.create({
         data: {
           bountyId: bounty.id,
           claimantId: req.user!.id,
@@ -1246,11 +1264,6 @@ app.post("/bounties/:id/claim", requireAuth, bountyClaimLimit, async (req, res, 
           claimant: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
         },
       });
-      await tx.bounty.update({
-        where: { id: bounty.id },
-        data: { status: "IN_REVIEW" },
-      });
-      return created;
     });
 
     await prisma.notification.create({
@@ -1270,60 +1283,83 @@ app.post("/bounties/:id/claim", requireAuth, bountyClaimLimit, async (req, res, 
   }
 });
 
-app.patch("/bounties/claims/:claimId", requireAuth, async (req, res, next) => {
-  try {
-    const claimId = paramStr(req.params.claimId);
-    const claim = await prisma.bountyClaim.findUnique({
-      where: { id: claimId },
-      include: { bounty: true },
-    });
-    if (!claim) throw new ApiError(404, "NOT_FOUND", "Claim not found");
-    if (claim.bounty.creatorId !== req.user!.id && !req.user!.isAdmin) {
-      throw new ApiError(403, "FORBIDDEN", "Only the bounty sponsor or admin can review this claim");
-    }
-    if (claim.bounty.status === "PAID" || claim.bounty.status === "CLOSED") {
-      throw new ApiError(400, "BOUNTY_FINALIZED", "This bounty has already been settled or closed");
-    }
-    if (claim.status !== "PENDING") {
-      throw new ApiError(400, "CLAIM_ALREADY_REVIEWED", "This claim has already been reviewed");
-    }
+app.patch("/bounties/claims/:claimId", requireAuth, asyncHandler(async (req, res) => {
+  const claimId = paramStr(req.params.claimId);
+  const body = z.object({ status: z.enum(["APPROVED", "REJECTED"]) }).parse(req.body);
 
-    const body = z.object({ status: z.enum(["APPROVED", "REJECTED"]) }).parse(req.body);
+  const claim = await prisma.bountyClaim.findUnique({
+    where: { id: claimId },
+    include: { bounty: true },
+  });
+  if (!claim) throw new ApiError(404, "NOT_FOUND", "Claim not found");
+  if (claim.bounty.creatorId !== req.user!.id && !req.user!.isAdmin) {
+    throw new ApiError(403, "FORBIDDEN", "Only the bounty sponsor or admin can review this claim");
+  }
+  if (claim.bounty.status === "PAID" || claim.bounty.status === "CLOSED") {
+    throw new ApiError(409, "BOUNTY_FINALIZED", "This bounty has already been settled or closed");
+  }
+  if (claim.status !== "PENDING") {
+    throw new ApiError(409, "CLAIM_ALREADY_REVIEWED", "This claim has already been reviewed");
+  }
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const reviewed = await tx.bountyClaim.update({
-        where: { id: claim.id },
-        data: { status: body.status },
+  const updated = await prisma.$transaction(async (tx) => {
+    // Acquire parent Bounty row lock before child BountyClaim to prevent deadlocks and races
+    if (body.status === "APPROVED") {
+      const bountyLock = await tx.bounty.updateMany({
+        where: { id: claim.bountyId, status: { in: ["OPEN", "IN_REVIEW"] } },
+        data: { status: "PAID" },
       });
-
-      if (body.status === "APPROVED") {
-        // Close any other pending claims and settle the bounty
-        await tx.bountyClaim.updateMany({
-          where: {
-            bountyId: claim.bountyId,
-            id: { not: claim.id },
-            status: "PENDING",
-          },
-          data: { status: "REJECTED" },
-        });
-        await tx.bounty.update({
-          where: { id: claim.bountyId },
-          data: { status: "PAID" },
-        });
-      } else {
-        const remainingPending = await tx.bountyClaim.count({
-          where: { bountyId: claim.bountyId, status: "PENDING" },
-        });
-        await tx.bounty.update({
-          where: { id: claim.bountyId },
-          data: { status: remainingPending > 0 ? "IN_REVIEW" : "OPEN" },
-        });
+      if (bountyLock.count !== 1) {
+        throw new ApiError(409, "BOUNTY_FINALIZED", "This bounty has already been settled or closed");
       }
 
-      return reviewed;
+      const claimLock = await tx.bountyClaim.updateMany({
+        where: { id: claim.id, status: "PENDING" },
+        data: { status: "APPROVED" },
+      });
+      if (claimLock.count !== 1) {
+        throw new ApiError(409, "CLAIM_ALREADY_REVIEWED", "This claim has already been reviewed");
+      }
+
+      await tx.bountyClaim.updateMany({
+        where: {
+          bountyId: claim.bountyId,
+          id: { not: claim.id },
+          status: "PENDING",
+        },
+        data: { status: "REJECTED" },
+      });
+    } else {
+      const bountyLock = await tx.bounty.updateMany({
+        where: { id: claim.bountyId, status: { in: ["OPEN", "IN_REVIEW"] } },
+        data: { updatedAt: new Date() },
+      });
+      if (bountyLock.count !== 1) {
+        throw new ApiError(409, "BOUNTY_FINALIZED", "This bounty has already been settled or closed");
+      }
+
+      const claimLock = await tx.bountyClaim.updateMany({
+        where: { id: claim.id, status: "PENDING" },
+        data: { status: "REJECTED" },
+      });
+      if (claimLock.count !== 1) {
+        throw new ApiError(409, "CLAIM_ALREADY_REVIEWED", "This claim has already been reviewed");
+      }
+
+      const remainingPending = await tx.bountyClaim.count({
+        where: { bountyId: claim.bountyId, status: "PENDING" },
+      });
+      await tx.bounty.update({
+        where: { id: claim.bountyId },
+        data: { status: remainingPending > 0 ? "IN_REVIEW" : "OPEN" },
+      });
+    }
+
+    const reviewed = await tx.bountyClaim.findUniqueOrThrow({
+      where: { id: claim.id },
     });
 
-    await prisma.notification.create({
+    await tx.notification.create({
       data: {
         userId: claim.claimantId,
         type: "BOUNTY_REVIEW",
@@ -1334,11 +1370,11 @@ app.patch("/bounties/claims/:claimId", requireAuth, async (req, res, next) => {
       },
     });
 
-    res.json({ data: updated });
-  } catch (e) {
-    next(e);
-  }
-});
+    return reviewed;
+  });
+
+  res.json({ data: updated });
+}));
 
 // Monetization Plan Requests (authenticated + rate-limited; manual activation only)
 app.post("/monetization/request", requireAuth, monetizationLimit, async (req, res, next) => {
@@ -1379,7 +1415,7 @@ app.post("/monetization/request", requireAuth, monetizationLimit, async (req, re
   }
 });
 
-app.get("/communities", validate(querySchema), async (req, res) => {
+app.get("/communities", validate(querySchema), asyncHandler(async (req, res) => {
   const p = page(req.query);
   const [communities, total] = await Promise.all([
     prisma.community.findMany({
@@ -1404,7 +1440,7 @@ app.get("/communities", validate(querySchema), async (req, res) => {
     createdAt: c.createdAt,
   }));
   res.json(envelope(enriched, total, p));
-});
+}));
 
 app.get("/communities/my/messages", requireAuth, async (req, res, next) => {
   try {
@@ -1548,7 +1584,7 @@ app.delete("/communities/:id", requireAuth, requireAdmin, async (req, res, next)
   }
 });
 
-app.get("/notifications", requireAuth, validate(querySchema), async (req, res) => {
+app.get("/notifications", requireAuth, validate(querySchema), asyncHandler(async (req, res) => {
   const p = page(req.query);
   const where = { userId: req.user!.id };
   const [data, total] = await Promise.all([
@@ -1561,7 +1597,7 @@ app.get("/notifications", requireAuth, validate(querySchema), async (req, res) =
     prisma.notification.count({ where }),
   ]);
   res.json(envelope(data, total, p));
-});
+}));
 
 app.patch("/notifications/:id/read", requireAuth, async (req, res, next) => {
   try {
@@ -1576,15 +1612,15 @@ app.patch("/notifications/:id/read", requireAuth, async (req, res, next) => {
   }
 });
 
-app.patch("/notifications/read-all", requireAuth, async (req, res) => {
+app.patch("/notifications/read-all", requireAuth, asyncHandler(async (req, res) => {
   await prisma.notification.updateMany({
     where: { userId: req.user!.id },
     data: { isRead: true },
   });
   res.status(204).end();
-});
+}));
 
-app.get("/stats", async (_req, res) => {
+app.get("/stats", asyncHandler(async (_req, res) => {
   const [users, contributions, communities, openBounties] = await Promise.all([
     prisma.user.count({ where: { isBlocked: false } }),
     prisma.contribution.count(),
@@ -1592,9 +1628,9 @@ app.get("/stats", async (_req, res) => {
     prisma.bounty.count({ where: { status: "OPEN" } }),
   ]);
   res.json({ data: { users, contributions, communities, openBounties } });
-});
+}));
 
-app.get("/admin/stats", requireAuth, requireAdmin, async (_q, res) => {
+app.get("/admin/stats", requireAuth, requireAdmin, asyncHandler(async (_q, res) => {
   const [users, contributions, communities, failed, openBounties, planRequests] = await Promise.all([
     prisma.user.count(),
     prisma.contribution.count(),
@@ -1604,9 +1640,9 @@ app.get("/admin/stats", requireAuth, requireAdmin, async (_q, res) => {
     prisma.planRequest.count({ where: { status: "PENDING" } }),
   ]);
   res.json({ data: { users, contributions, communities, openBounties, planRequests, sync: { failed } } });
-});
+}));
 
-app.get("/admin/users", requireAuth, requireAdmin, validate(querySchema), async (req, res) => {
+app.get("/admin/users", requireAuth, requireAdmin, validate(querySchema), asyncHandler(async (req, res) => {
   const p = page(req.query);
   const q = String(req.query.search || "");
   const where = q ? { username: { contains: q, mode: "insensitive" as const } } : {};
@@ -1621,7 +1657,7 @@ app.get("/admin/users", requireAuth, requireAdmin, validate(querySchema), async 
     prisma.user.count({ where }),
   ]);
   res.json(envelope(data.map(publicUser), total, p));
-});
+}));
 
 app.patch("/admin/users/:id/plan", requireAuth, requireAdmin, async (req, res, next) => {
   try {
@@ -1629,6 +1665,7 @@ app.patch("/admin/users/:id/plan", requireAuth, requireAdmin, async (req, res, n
     const updated = await prisma.user.update({
       where: { id: paramStr(req.params.id) },
       data: { plan: body.plan },
+      include: { community: true },
     });
     res.json({ data: publicUser(updated) });
   } catch (e) {
@@ -1636,14 +1673,14 @@ app.patch("/admin/users/:id/plan", requireAuth, requireAdmin, async (req, res, n
   }
 });
 
-app.get("/admin/plan-requests", requireAuth, requireAdmin, async (_req, res) => {
+app.get("/admin/plan-requests", requireAuth, requireAdmin, asyncHandler(async (_req, res) => {
   const list = await prisma.planRequest.findMany({
     include: { user: { select: { username: true } } },
     orderBy: { createdAt: "desc" },
     take: 50,
   });
   res.json({ data: list });
-});
+}));
 
 app.patch("/admin/plan-requests/:id", requireAuth, requireAdmin, async (req, res, next) => {
   try {
@@ -1668,23 +1705,19 @@ for (const [path, isBlocked] of [
   ["/admin/users/:id/block", true],
   ["/admin/users/:id/unblock", false],
 ] as const) {
-  app.patch(path, requireAuth, requireAdmin, async (req, res, next) => {
-    try {
-      res.json({
-        data: await prisma.user.update({
-          where: { id: paramStr(req.params.id) },
-          data: { isBlocked },
-        }),
-      });
-    } catch (e) {
-      next(e);
-    }
-  });
+  app.patch(path, requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+    const updated = await prisma.user.update({
+      where: { id: paramStr(req.params.id) },
+      data: { isBlocked },
+      include: { community: true },
+    });
+    res.json({ data: publicUser(updated) });
+  }));
 }
 
-app.get("/admin/scoring-rules", requireAuth, requireAdmin, async (_q, res) =>
+app.get("/admin/scoring-rules", requireAuth, requireAdmin, asyncHandler(async (_q, res) =>
   res.json({ data: await prisma.scoringRule.findMany() }),
-);
+));
 
 app.put("/admin/scoring-rules", requireAuth, requireAdmin, async (req, res, next) => {
   try {

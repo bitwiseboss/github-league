@@ -80,9 +80,20 @@ export async function searchGoodFirstIssues(
   const langFilter = safeLang !== "All" ? ` language:${safeLang}` : "";
   const query = `label:"good first issue" state:open is:issue no:assignee${langFilter}`;
 
+  const searchGitHubIssues = (
+    octokit: Octokit,
+    params: {
+      q: string;
+      sort?: "updated" | "created" | "comments";
+      order?: "desc" | "asc";
+      per_page?: number;
+      page?: number;
+    },
+  ) => octokit.request("GET /search/issues", params);
+
   const runSearch = async (token?: string) => {
     const octokit = token ? new Octokit({ auth: token }) : new Octokit();
-    return octokit.rest.search.issuesAndPullRequests({
+    return searchGitHubIssues(octokit, {
       q: query,
       sort: "updated",
       order: "desc",
@@ -96,9 +107,11 @@ export async function searchGoodFirstIssues(
     try {
       const res = await runSearch(decrypt(encryptedToken));
       data = res.data;
-    } catch (err: any) {
+    } catch (err: unknown) {
       // If stored user OAuth token was revoked or invalid, fall back to unauthenticated public search
-      if (err?.status === 401 || err?.name === "Error") {
+      const status = (err as { status?: number })?.status;
+      const name = (err as { name?: string })?.name;
+      if (status === 401 || name === "Error") {
         const res = await runSearch();
         data = res.data;
       } else {
@@ -172,7 +185,7 @@ export async function syncUser(userId: string) {
   try {
     const octokit = new Octokit({ auth: decrypt(user.accessToken) });
 
-    const authoredRes = await octokit.rest.search.issuesAndPullRequests({
+    const authoredRes = await octokit.request("GET /search/issues", {
       q: `author:${user.username}`,
       sort: "updated",
       order: "desc",
@@ -242,7 +255,7 @@ export async function syncUser(userId: string) {
       syncedCount += 1;
     }
 
-    const reviewedRes = await octokit.rest.search.issuesAndPullRequests({
+    const reviewedRes = await octokit.request("GET /search/issues", {
       q: `reviewed-by:${user.username} is:pr`,
       sort: "updated",
       order: "desc",

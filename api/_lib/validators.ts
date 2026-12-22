@@ -23,7 +23,10 @@ export function normalizeDiscoverLanguage(raw?: string): DiscoverLanguage {
 }
 
 export function isSafeHttpsUrl(value: string): boolean {
-  if (!value || /[\s\u0000-\u001f]/.test(value)) return false;
+  if (!value || /\s/.test(value)) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) <= 0x1f) return false;
+  }
   try {
     const parsed = new URL(value);
     return parsed.protocol === "https:" && Boolean(parsed.hostname);

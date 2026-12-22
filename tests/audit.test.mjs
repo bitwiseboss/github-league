@@ -29,7 +29,7 @@ test("Database migration preserves existing data and enforces new constraints in
   const oldSchema = execSync("git show 56e6b3f:prisma/schema.prisma", { cwd: ROOT });
   const tmpOld = path.join(ROOT, "tests", ".tmp_old.prisma");
   fs.writeFileSync(tmpOld, oldSchema);
-  let baselineSql = "";
+  let baselineSql;
   try {
     baselineSql = execSync(
       `npx prisma migrate diff --from-empty --to-schema-datamodel "${tmpOld}" --script`,
@@ -101,6 +101,25 @@ test("Database migration preserves existing data and enforces new constraints in
     () => db.exec(`INSERT INTO "QuestCompletion" ("id", "userId", "questId", "pointsAwarded") VALUES ('q2', 'u1', 'q-merger', 30);`),
     (err) => err.code === "23505",
   );
+
+  // Verify atomic RateLimit SQL handles concurrent first-inserts and window increments cleanly
+  const now = new Date();
+  const nextReset = new Date(now.getTime() + 60_000);
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      db.query(
+        `INSERT INTO "RateLimit" ("key", "count", "resetAt")
+         VALUES ($1, 1, $2)
+         ON CONFLICT ("key") DO UPDATE SET
+           "count" = CASE WHEN "RateLimit"."resetAt" <= $3 THEN 1 ELSE "RateLimit"."count" + 1 END,
+           "resetAt" = CASE WHEN "RateLimit"."resetAt" <= $3 THEN $2 ELSE "RateLimit"."resetAt" END
+         RETURNING "count", "resetAt"`,
+        ["concurrent:key", nextReset.toISOString(), now.toISOString()],
+      ),
+    ),
+  );
+  const counts = results.map((r) => r.rows[0].count).sort((a, b) => a - b);
+  assert.deepEqual(counts, [1, 2, 3, 4, 5]);
 
   await db.close();
 });
@@ -321,6 +340,7 @@ function createIsolatedPrisma() {
         if ("gt" in v && !(row[k] > v.gt)) return false;
         if ("gte" in v && !(row[k] >= v.gte)) return false;
         if ("not" in v && row[k] === v.not) return false;
+        if ("in" in v && (!Array.isArray(v.in) || !v.in.includes(row[k]))) return false;
         if ("contains" in v && !String(row[k] || "").toLowerCase().includes(String(v.contains).toLowerCase())) return false;
       } else if (row[k] !== v) {
         return false;
@@ -351,10 +371,28 @@ function createIsolatedPrisma() {
     return out;
   };
 
+  let txQueue = Promise.resolve();
   const db = {
     async $transaction(fn) {
       if (Array.isArray(fn)) return Promise.all(fn);
-      return fn(db);
+      // Serialize interactive transactions like PostgreSQL row locks & rollback on error
+      const run = txQueue.then(async () => {
+        const snap = {
+          bounties: state.bounties.map((b) => ({ ...b })),
+          bountyClaims: state.bountyClaims.map((c) => ({ ...c })),
+          notifications: state.notifications.map((n) => ({ ...n })),
+        };
+        try {
+          return await fn(db);
+        } catch (err) {
+          state.bounties = snap.bounties;
+          state.bountyClaims = snap.bountyClaims;
+          state.notifications = snap.notifications;
+          throw err;
+        }
+      });
+      txQueue = run.catch(() => {});
+      return run;
     },
     scoringRule: {
       count: async () => state.scoringRules.length,
@@ -533,6 +571,16 @@ function createIsolatedPrisma() {
         Object.assign(b, data, { updatedAt: new Date() });
         return b;
       },
+      updateMany: async ({ where, data }) => {
+        let count = 0;
+        for (const b of state.bounties) {
+          if (matches(b, where)) {
+            Object.assign(b, data, { updatedAt: new Date() });
+            count++;
+          }
+        }
+        return { count };
+      },
     },
     bountyClaim: {
       count: async ({ where } = {}) => state.bountyClaims.filter((c) => matches(c, where)).length,
@@ -551,6 +599,11 @@ function createIsolatedPrisma() {
           ...c,
           bounty: include?.bounty ? state.bounties.find((b) => b.id === c.bountyId) : undefined,
         };
+      },
+      findUniqueOrThrow: async ({ where, include }) => {
+        const found = await db.bountyClaim.findUnique({ where, include });
+        if (!found) throw new Error("BountyClaim not found");
+        return found;
       },
       create: async ({ data, include }) => {
         const c = { id: nextId("claim"), status: "PENDING", createdAt: new Date(), updatedAt: new Date(), ...data };
@@ -792,14 +845,117 @@ test("Full Express API audit verification against isolated test database", async
     assert.equal(state.bounties.find((b) => b.id === bountyId).status, "PAID");
     assert.equal(state.bountyClaims.find((c) => c.id === claim2Id).status, "REJECTED");
 
-    // Reviewing claim2 afterward cannot reopen PAID bounty
+    // Reviewing claim2 afterward cannot reopen PAID bounty (returns 409 conflict)
     const lateReject = await fetch(`${baseUrl}/api/bounties/claims/${claim2Id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", Cookie: cookieFor("user_admin") },
       body: JSON.stringify({ status: "REJECTED" }),
     });
-    assert.equal(lateReject.status, 400);
+    assert.equal(lateReject.status, 409);
     assert.equal(state.bounties.find((b) => b.id === bountyId).status, "PAID");
+
+    // D2. Concurrent claim review race-condition protection (same claim + two claims on same bounty)
+    const concBountyRes = await fetch(`${baseUrl}/api/bounties`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: cookieFor("user_admin") },
+      body: JSON.stringify({
+        repoFullName: "org/oss",
+        issueUrl: "https://github.com/org/oss/issues/77",
+        title: "Concurrency test bounty",
+        description: "Verify atomic claim reviews under parallel requests",
+        rewardAmount: 200,
+      }),
+    });
+    assert.equal(concBountyRes.status, 201);
+    const concBountyId = (await concBountyRes.json()).data.id;
+
+    const concClaim1Id = (
+      await (
+        await fetch(`${baseUrl}/api/bounties/${concBountyId}/claim`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieFor("user_dev") },
+          body: JSON.stringify({ prUrl: "https://github.com/org/oss/pull/78" }),
+        })
+      ).json()
+    ).data.id;
+
+    const concClaim2Id = (
+      await (
+        await fetch(`${baseUrl}/api/bounties/${concBountyId}/claim`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieFor("user_closed") },
+          body: JSON.stringify({ prUrl: "https://github.com/org/oss/pull/79" }),
+        })
+      ).json()
+    ).data.id;
+
+    const notifCountBeforeConc = state.notifications.length;
+    const [raceResA, raceResB] = await Promise.all([
+      fetch(`${baseUrl}/api/bounties/claims/${concClaim1Id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookieFor("user_admin") },
+        body: JSON.stringify({ status: "APPROVED" }),
+      }),
+      fetch(`${baseUrl}/api/bounties/claims/${concClaim2Id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookieFor("user_admin") },
+        body: JSON.stringify({ status: "APPROVED" }),
+      }),
+    ]);
+    const raceStatuses = [raceResA.status, raceResB.status].sort((a, b) => a - b);
+    assert.deepEqual(raceStatuses, [200, 409]);
+    assert.equal(state.bounties.find((b) => b.id === concBountyId).status, "PAID");
+    const concClaims = state.bountyClaims.filter((c) => c.bountyId === concBountyId);
+    assert.equal(concClaims.filter((c) => c.status === "APPROVED").length, 1);
+    assert.equal(concClaims.filter((c) => c.status === "REJECTED").length, 1);
+    assert.equal(
+      state.notifications.slice(notifCountBeforeConc).filter((n) => n.type === "BOUNTY_REVIEW").length,
+      1,
+    );
+
+    // Concurrent duplicate review of the same pending claim also returns 200 + 409 with 1 notification
+    const conc2BountyId = (
+      await (
+        await fetch(`${baseUrl}/api/bounties`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieFor("user_admin") },
+          body: JSON.stringify({
+            repoFullName: "org/oss",
+            issueUrl: "https://github.com/org/oss/issues/88",
+            title: "Same-claim concurrency test",
+            description: "Verify same-claim approve vs reject race returns 409",
+            rewardAmount: 150,
+          }),
+        })
+      ).json()
+    ).data.id;
+    const sameClaimId = (
+      await (
+        await fetch(`${baseUrl}/api/bounties/${conc2BountyId}/claim`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieFor("user_dev") },
+          body: JSON.stringify({ prUrl: "https://github.com/org/oss/pull/89" }),
+        })
+      ).json()
+    ).data.id;
+    const notifBeforeSame = state.notifications.length;
+    const [sameA, sameB] = await Promise.all([
+      fetch(`${baseUrl}/api/bounties/claims/${sameClaimId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookieFor("user_admin") },
+        body: JSON.stringify({ status: "APPROVED" }),
+      }),
+      fetch(`${baseUrl}/api/bounties/claims/${sameClaimId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Cookie: cookieFor("user_admin") },
+        body: JSON.stringify({ status: "REJECTED" }),
+      }),
+    ]);
+    assert.deepEqual([sameA.status, sameB.status].sort((a, b) => a - b), [200, 409]);
+    assert.equal(
+      state.notifications.slice(notifBeforeSame).filter((n) => n.type === "BOUNTY_REVIEW").length,
+      1,
+    );
 
     // E. Quests: q-bounty requires APPROVED claim; q-merger awards +30 once without duplication
     const qRes1 = await fetch(`${baseUrl}/api/quests`, {
@@ -927,6 +1083,73 @@ test("Full Express API audit verification against isolated test database", async
       (await fetch(`${baseUrl}/api/admin/stats`, { headers: { Cookie: cookieFor("user_admin") } })).status,
       200,
     );
+
+    // K. Privacy & response sanitization: admin block/unblock never exposes email or accessToken
+    const blockRes = await fetch(`${baseUrl}/api/admin/users/user_closed/block`, {
+      method: "PATCH",
+      headers: { Cookie: cookieFor("user_admin") },
+    });
+    assert.equal(blockRes.status, 200);
+    const blockedBody = await blockRes.json();
+    assert.equal(blockedBody.data.isBlocked, true);
+    assert.equal("email" in blockedBody.data, false);
+    assert.equal("accessToken" in blockedBody.data, false);
+
+    const unblockRes = await fetch(`${baseUrl}/api/admin/users/user_closed/unblock`, {
+      method: "PATCH",
+      headers: { Cookie: cookieFor("user_admin") },
+    });
+    assert.equal(unblockRes.status, 200);
+    const unblockedBody = await unblockRes.json();
+    assert.equal(unblockedBody.data.isBlocked, false);
+    assert.equal("email" in unblockedBody.data, false);
+    assert.equal("accessToken" in unblockedBody.data, false);
+
+    // L. Profile contributions privacy: blocked users and private profiles hidden except owner
+    const blockedContribRes = await fetch(`${baseUrl}/api/users/user_blocked/contributions`);
+    assert.equal(blockedContribRes.status, 404);
+
+    // Set user_dev visibility to private temporarily
+    const makePrivate = await fetch(`${baseUrl}/api/users/me`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieFor("user_dev") },
+      body: JSON.stringify({ visibility: "private" }),
+    });
+    assert.equal(makePrivate.status, 200);
+
+    assert.equal((await fetch(`${baseUrl}/api/users/user_dev/contributions`)).status, 404);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/users/user_dev/contributions`, {
+        headers: { Cookie: cookieFor("user_closed") },
+      })).status,
+      404,
+    );
+    const ownerContrib = await fetch(`${baseUrl}/api/users/user_dev/contributions`, {
+      headers: { Cookie: cookieFor("user_dev") },
+    });
+    assert.equal(ownerContrib.status, 200);
+    assert.equal((await ownerContrib.json()).data.length, 3);
+
+    // Restore user_dev visibility
+    await fetch(`${baseUrl}/api/users/me`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Cookie: cookieFor("user_dev") },
+      body: JSON.stringify({ visibility: "public" }),
+    });
+
+    // M. Express 4 async error forwarding on previously unwrapped routes
+    const origContribCount = db.contribution.count;
+    db.contribution.count = async () => {
+      throw new Error("Simulated DB outage");
+    };
+    try {
+      const errRes = await fetch(`${baseUrl}/api/stats`);
+      assert.equal(errRes.status, 500);
+      const errJson = await errRes.json();
+      assert.equal(errJson.error.code, "INTERNAL_ERROR");
+    } finally {
+      db.contribution.count = origContribCount;
+    }
   } finally {
     server.close();
   }

@@ -10,6 +10,27 @@ export const prismaRateLimitStore: RateLimitStore = {
     const now = new Date();
     const nextReset = new Date(now.getTime() + windowMs);
 
+    const client = prisma as typeof prisma & {
+      $queryRaw?: <T = unknown>(strings: TemplateStringsArray, ...values: unknown[]) => Promise<T>;
+    };
+
+    if (typeof client.$queryRaw === "function") {
+      const rows = await client.$queryRaw<Array<{ count: number; resetAt: Date }>>`
+        INSERT INTO "RateLimit" ("key", "count", "resetAt")
+        VALUES (${key}, 1, ${nextReset})
+        ON CONFLICT ("key") DO UPDATE SET
+          "count" = CASE WHEN "RateLimit"."resetAt" <= ${now} THEN 1 ELSE "RateLimit"."count" + 1 END,
+          "resetAt" = CASE WHEN "RateLimit"."resetAt" <= ${now} THEN ${nextReset} ELSE "RateLimit"."resetAt" END
+        RETURNING "count", "resetAt"
+      `;
+      const row = rows[0];
+      return {
+        allowed: row.count <= max,
+        remaining: Math.max(0, max - row.count),
+        resetAt: new Date(row.resetAt),
+      };
+    }
+
     const record = await prisma.$transaction(async (tx) => {
       const existing = await tx.rateLimit.findUnique({ where: { key } });
       if (!existing || existing.resetAt <= now) {

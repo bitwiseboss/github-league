@@ -233,12 +233,28 @@ const http = axios.create({
   withCredentials: true,
 });
 
-const mapContribution = (c: any): Contribution => ({
+type RawContribution = {
+  id: string;
+  userId: string;
+  type: string;
+  status: Contribution["status"];
+  title: string;
+  points: number;
+  url?: string | null;
+  createdAt: string | Date;
+  syncedAt: string | Date;
+  repository?: {
+    fullName?: string;
+    url?: string | null;
+  } | null;
+};
+
+const mapContribution = (c: RawContribution): Contribution => ({
   id: c.id,
   userId: c.userId,
   repoName: c.repository?.fullName || "external/repo",
   repoUrl: safeHref(c.url || c.repository?.url),
-  type: c.type === "PULL_REQUEST" ? "PR" : c.type,
+  type: c.type === "PULL_REQUEST" ? "PR" : (c.type as Contribution["type"]),
   status: c.status,
   title: c.title,
   points: c.points,
@@ -246,7 +262,7 @@ const mapContribution = (c: any): Contribution => ({
   syncedAt: String(c.syncedAt).slice(0, 10),
 });
 
-const mapEntry = (u: any, fallbackRank = 1): Entry => ({
+const mapEntry = (u: User, fallbackRank = 1): Entry => ({
   rank: u.rank ?? fallbackRank,
   userId: u.id,
   username: u.username,
@@ -368,7 +384,7 @@ export const api = {
     if (opts?.search) params.search = opts.search;
     const res = await http.get("/leaderboard", { params });
     return {
-      entries: (res.data.data || []).map((u: any, i: number) => mapEntry(u, i + 1)),
+      entries: ((res.data.data || []) as User[]).map((u, i) => mapEntry(u, i + 1)),
       total: res.data.meta?.total ?? 0,
     };
   },
@@ -457,7 +473,7 @@ export const api = {
   },
   adminUsers: async (search = ""): Promise<Entry[]> => {
     const res = await http.get("/admin/users", { params: { search, page: 1, pageSize: 50 } });
-    return (res.data.data || []).map((u: any, i: number) => mapEntry(u, i + 1));
+    return ((res.data.data || []) as User[]).map((u, i) => mapEntry(u, i + 1));
   },
   adminToggleBlock: async (id: string, block: boolean) => {
     await http.patch(`/admin/users/${id}/${block ? "block" : "unblock"}`);
@@ -541,7 +557,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   React.useEffect(() => {
-    login().catch(() => setLoading(false));
+    let active = true;
+    api
+      .me()
+      .then((signedInUser) => {
+        if (active) setUser(signedInUser);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   return (
