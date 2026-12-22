@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bell, Check, Github, LayoutDashboard, LogOut, Shield, Users, Zap } from "lucide-react";
+import { Bell, Check, DollarSign, Github, LayoutDashboard, LogOut, Shield, Users, Zap } from "lucide-react";
 import { api, useAuth, useData, type Community, type Entry, type ScoringRule } from "../state/auth";
 import { Pill, useToast } from "../components/ui";
 import { Modal } from "./member";
@@ -11,7 +11,7 @@ const adminLinks: Array<[string, string, React.ElementType]> = [
   ["Communities", "/admin/communities", Users],
   ["Developers", "/admin/users", Users],
   ["Scoring rules", "/admin/scoring", Zap],
-  ["Reports & flags", "/admin/reports", Shield],
+  ["Plans & Sponsors", "/admin/reports", DollarSign],
 ];
 
 export function AdminShell() {
@@ -62,8 +62,8 @@ export function AdminOverview() {
         {[
           ["Total developers", String(data?.users ?? "—"), "Connected GitHub accounts"],
           ["Contributions tracked", String(data?.contributions ?? "—"), "Synced external work"],
-          ["Active communities", String(data?.communities ?? "—"), "Colleges & groups"],
-          ["Failed sync jobs", String(data?.sync?.failed ?? "0"), "Recent sync health"],
+          ["Open bounties", String(data?.openBounties ?? "0"), "Active cash rewards"],
+          ["Pending plan requests", String(data?.planRequests ?? "0"), "Pro / Recruiter / Sponsor"],
         ].map(([a, b, c]) => (
           <article className="stat" key={a}>
             <span>{a}</span>
@@ -173,6 +173,11 @@ export function UsersPage() {
     setPending(null);
   };
 
+  const changePlan = async (userId: string, plan: "free" | "pro" | "recruiter") => {
+    await api.adminUpdateUserPlan(userId, plan);
+    await queryClient.invalidateQueries({ queryKey: ["admin-users"] });
+  };
+
   return (
     <>
       <AdminTable
@@ -180,7 +185,7 @@ export function UsersPage() {
         action="Search"
         search={search}
         setSearch={setSearch}
-        headers={["Developer", "Community", "Score", "Status", ""]}
+        headers={["Developer", "Community", "Score", "Plan", ""]}
         rows={rows.map((p) => (
           <>
             <Link className="identity" to={"/u/" + p.username}>
@@ -189,8 +194,17 @@ export function UsersPage() {
             </Link>
             <span>{p.communityName || "—"}</span>
             <span>{p.score}</span>
-            <span className={p.isBlocked ? "status OPEN" : "status MERGED"}>
-              {p.isBlocked ? "blocked" : "active"}
+            <span>
+              <select
+                value={p.plan || "free"}
+                onChange={(e) =>
+                  changePlan(p.userId, e.target.value as "free" | "pro" | "recruiter")
+                }
+              >
+                <option value="free">free</option>
+                <option value="pro">pro</option>
+                <option value="recruiter">recruiter</option>
+              </select>
             </span>
             <button className="row-action" onClick={() => setPending(p)}>
               {p.isBlocked ? "Unblock" : "Block"}
@@ -269,11 +283,45 @@ export function Scoring() {
 }
 
 export function Reports() {
+  const queryClient = useQueryClient();
+  const { data: requests = [] } = useData("plan-requests", api.adminPlanRequests);
+
+  const act = async (id: string, status: "APPROVED" | "DISMISSED") => {
+    await api.adminUpdatePlanRequest(id, status);
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["plan-requests"] }),
+      queryClient.invalidateQueries({ queryKey: ["adminstats"] }),
+      queryClient.invalidateQueries({ queryKey: ["admin-users"] }),
+    ]);
+  };
+
   return (
     <AdminTable
-      title="Reports & flags"
-      headers={["Subject", "Reason", "Reporter", "Date"]}
-      rows={[]}
+      title="Plan & Sponsor Requests"
+      headers={["Email / User", "Plan", "Organization", "Status", ""]}
+      rows={requests.map((r) => (
+        <>
+          <span>
+            <b>{r.email}</b>
+            <small>{r.user?.username ? `@${r.user.username}` : "Guest inquiry"}</small>
+          </span>
+          <span>
+            <Pill>{r.plan.toUpperCase()}</Pill>
+          </span>
+          <span>{r.orgName || "—"}</span>
+          <span>{r.status}</span>
+          <span className="admin-actions">
+            {r.status === "PENDING" && (
+              <>
+                <button onClick={() => act(r.id, "APPROVED")}>Approve</button>
+                <button className="row-action" onClick={() => act(r.id, "DISMISSED")}>
+                  Dismiss
+                </button>
+              </>
+            )}
+          </span>
+        </>
+      ))}
     />
   );
 }

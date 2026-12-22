@@ -42,6 +42,39 @@ export async function fetchUserRepos(encryptedToken: string) {
   }));
 }
 
+export async function searchGoodFirstIssues(language?: string, encryptedToken?: string) {
+  const octokit = encryptedToken
+    ? new Octokit({ auth: decrypt(encryptedToken) })
+    : new Octokit();
+  const langFilter =
+    language && language.toLowerCase() !== "all" ? ` language:${language}` : "";
+  const { data } = await octokit.rest.search.issuesAndPullRequests({
+    q: `label:"good first issue" state:open is:issue no:assignee${langFilter}`,
+    sort: "updated",
+    order: "desc",
+    per_page: 24,
+  });
+
+  return data.items.map((item) => {
+    const repoName = item.repository_url.split("/").slice(-2).join("/");
+    return {
+      id: item.node_id,
+      number: item.number,
+      title: item.title,
+      url: item.html_url,
+      repoName,
+      repoUrl: `https://github.com/${repoName}`,
+      comments: item.comments,
+      createdAt: item.created_at.slice(0, 10),
+      updatedAt: item.updated_at.slice(0, 10),
+      labels: item.labels
+        .map((l) => (typeof l === "string" ? l : l.name || ""))
+        .filter(Boolean)
+        .slice(0, 4),
+    };
+  });
+}
+
 export async function syncUser(userId: string) {
   const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
   const log = await prisma.syncLog.create({
@@ -51,7 +84,6 @@ export async function syncUser(userId: string) {
   try {
     const octokit = new Octokit({ auth: decrypt(user.accessToken) });
 
-    // Search authored PRs and issues in public repos (limit 200 recent items for serverless speed)
     const authoredRes = await octokit.rest.search.issuesAndPullRequests({
       q: `author:${user.username}`,
       sort: "updated",
@@ -122,7 +154,6 @@ export async function syncUser(userId: string) {
       syncedCount += 1;
     }
 
-    // Fetch reviewed PRs in external repos (cap at 20 PRs per sync to stay fast)
     const reviewedRes = await octokit.rest.search.issuesAndPullRequests({
       q: `reviewed-by:${user.username} is:pr`,
       sort: "updated",
@@ -214,7 +245,7 @@ export async function syncUser(userId: string) {
         message:
           syncedCount > 0
             ? `GitHub sync finished: ${syncedCount} external contributions tracked (${newScore} pts total).`
-            : "GitHub sync finished. External open-source PRs, issues, and reviews you author earn league points.",
+            : "GitHub sync finished. Author PRs, issues, or reviews on external repos (or claim a bounty!) to earn league points.",
       },
     });
 

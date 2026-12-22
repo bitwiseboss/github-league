@@ -28,6 +28,7 @@ import {
 } from "./pages/admin";
 import { Achievements, CollegeRankings, Members, Repositories, Universities, UniversityProfile } from "./pages/league";
 import { Community } from "./pages/community";
+import { BountiesPage, DiscoverPage, PricingPage, TalentPage } from "./pages/ecosystem";
 
 function NotFound() {
   return (
@@ -35,9 +36,7 @@ function NotFound() {
       <div>
         <Pill>404</Pill>
         <h1>This branch doesn’t exist.</h1>
-        <p>
-          The page you’re looking for has moved or never made it past review.
-        </p>
+        <p>The page you’re looking for has moved or never made it past review.</p>
         <Link className="button dark" to="/">
           Back to home <ArrowRight size={16} />
         </Link>
@@ -45,6 +44,7 @@ function NotFound() {
     </section>
   );
 }
+
 function App() {
   return (
     <Routes>
@@ -54,15 +54,19 @@ function App() {
         <Route path="/contact" element={<Contact />} />
         <Route path="/login" element={<Login />} />
         <Route path="/auth/callback" element={<Callback />} />
+        <Route path="/discover" element={<DiscoverPage />} />
+        <Route path="/bounties" element={<BountiesPage />} />
+        <Route path="/talent" element={<TalentPage />} />
+        <Route path="/pricing" element={<PricingPage />} />
+        <Route path="/leaderboard" element={<Leaderboard />} />
+        <Route path="/u/:username" element={<Profile />} />
         <Route element={<Protected />}>
           <Route path="/onboarding" element={<Onboarding />} />
           <Route path="/dashboard" element={<Dashboard />} />
-          <Route path="/leaderboard" element={<Leaderboard />} />
           <Route path="/universities" element={<Universities />} />
           <Route path="/university/jecrc" element={<UniversityProfile />} />
           <Route path="/university/jecrc/members" element={<Members />} />
           <Route path="/university/jecrc/rankings" element={<CollegeRankings />} />
-          <Route path="/u/:username" element={<Profile />} />
           <Route path="/contributions" element={<Contributions />} />
           <Route path="/profile" element={<Profile editable />} />
           <Route path="/settings" element={<SettingsPage />} />
@@ -85,6 +89,7 @@ function App() {
     </Routes>
   );
 }
+
 function ErrorBoundary({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState(false);
   React.useEffect(() => {
@@ -94,9 +99,11 @@ function ErrorBoundary({ children }: { children: React.ReactNode }) {
   }, []);
   return error ? <NotFound /> : <>{children}</>;
 }
+
 const client = new QueryClient({
   defaultOptions: { queries: { staleTime: 60000, retry: 1 } },
 });
+
 createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
@@ -110,4 +117,3 @@ createRoot(document.getElementById("root")!).render(
     </ErrorBoundary>
   </React.StrictMode>,
 );
-

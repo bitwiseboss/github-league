@@ -15,14 +15,19 @@ export function useToast() {
 }
 
 const guestNav = [
+  ["Explore", "/discover"],
+  ["Bounties", "/bounties"],
+  ["Talent", "/talent"],
+  ["Pricing", "/pricing"],
   ["How it works", "/about"],
-  ["Contact", "/contact"],
 ];
 const memberNav = [
   ["Dashboard", "/dashboard"],
-  ["Community", "/community"],
+  ["Explore", "/discover"],
+  ["Bounties", "/bounties"],
+  ["Talent", "/talent"],
   ["Rankings", "/leaderboard"],
-  ["Repositories", "/repositories"],
+  ["Community", "/community"],
 ];
 
 function Header() {
@@ -67,9 +72,13 @@ function Header() {
             {open && (
               <div className="profile-menu" onClick={() => setOpen(false)}>
                 <Link to="/dashboard">Dashboard</Link>
-                <Link to="/repositories">GitHub repositories</Link>
+                <Link to="/discover">Explore &amp; Quests</Link>
+                <Link to="/bounties">Bounties</Link>
+                <Link to="/talent">Talent Pool</Link>
+                <Link to="/repositories">GitHub repos</Link>
                 <Link to="/universities">Communities</Link>
                 <Link to="/achievements">Achievements</Link>
+                <Link to="/pricing">Plans &amp; Pro</Link>
                 <Link to="/profile">Your profile</Link>
                 <Link to="/settings">Settings</Link>
                 {role === "admin" && <Link to="/admin">Admin console</Link>}
@@ -244,6 +253,7 @@ export function Leaderboard({ compact = false }: { compact?: boolean }) {
               <img src={row.avatarUrl} alt={row.username} />
               <b>@{row.username}</b>
               {row.rank === 1 && <Pill>Leader</Pill>}
+              {row.openToWork && <Pill>Open to work</Pill>}
             </span>
             <span className="community">{row.communityName || "Independent"}</span>
             <span className="score">

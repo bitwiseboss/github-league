@@ -19,8 +19,15 @@ export type User = {
   isBlocked: boolean;
   visibility: "public" | "private";
   bio?: string | null;
+  headline?: string | null;
+  skills: string[];
+  openToWork: boolean;
+  sponsorUrl?: string | null;
+  plan: "free" | "pro" | "recruiter" | string;
+  profileViews: number;
   mergedPrs?: number;
   totalContributions?: number;
+  weeklyStreak?: number;
   heatmap?: number[];
 };
 
@@ -55,6 +62,10 @@ export type Entry = {
   communityName: string | null;
   score: number;
   isBlocked?: boolean;
+  plan?: string;
+  openToWork?: boolean;
+  skills?: string[];
+  headline?: string | null;
 };
 
 export type Repository = {
@@ -73,10 +84,14 @@ export type SummaryData = {
   score: number;
   rank: number;
   weeklyPoints: number;
+  weeklyStreak: number;
   mergedPrs: number;
   totalContributions: number;
   lastSyncedAt: string | null;
   unreadNotifications: number;
+  outreachCount: number;
+  profileViews: number;
+  topRepos: Array<{ name: string; points: number }>;
   heatmap: number[];
   trend: Array<{ week: string; score: number }>;
 };
@@ -109,6 +124,94 @@ export type ScoringRule = {
   points: number;
 };
 
+export type Quest = {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  progress: number;
+  target: number;
+  rewardLabel: string;
+  completed: boolean;
+};
+
+export type GoodFirstIssue = {
+  id: string;
+  number: number;
+  title: string;
+  url: string;
+  repoName: string;
+  repoUrl: string;
+  comments: number;
+  createdAt: string;
+  updatedAt: string;
+  labels: string[];
+};
+
+export type BountyClaim = {
+  id: string;
+  bountyId: string;
+  claimantId: string;
+  prUrl: string;
+  note?: string | null;
+  status: "PENDING" | "APPROVED" | "REJECTED" | string;
+  createdAt: string;
+  claimant: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatarUrl: string;
+  };
+};
+
+export type Bounty = {
+  id: string;
+  creatorId: string;
+  repoFullName: string;
+  issueUrl: string;
+  title: string;
+  description: string;
+  rewardAmount: number;
+  currency: "USD" | "INR" | string;
+  difficulty: "Easy" | "Medium" | "Hard" | string;
+  tags: string[];
+  status: "OPEN" | "IN_REVIEW" | "PAID" | "CLOSED" | string;
+  featured: boolean;
+  createdAt: string;
+  creator: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatarUrl: string;
+  };
+  claims: BountyClaim[];
+};
+
+export type OutreachItem = {
+  id: string;
+  company: string;
+  roleTitle: string;
+  compensation?: string | null;
+  message: string;
+  createdAt: string;
+  sender: {
+    username: string;
+    displayName: string;
+    avatarUrl: string;
+  };
+};
+
+export type PlanRequestItem = {
+  id: string;
+  email: string;
+  plan: string;
+  orgName?: string | null;
+  notes?: string | null;
+  status: string;
+  createdAt: string;
+  user?: { username: string } | null;
+};
+
 const http = axios.create({
   baseURL: "/api",
   withCredentials: true,
@@ -136,6 +239,10 @@ const mapEntry = (u: any, fallbackRank = 1): Entry => ({
   communityName: u.communityName || "Independent",
   score: u.score ?? 0,
   isBlocked: u.isBlocked,
+  plan: u.plan,
+  openToWork: u.openToWork,
+  skills: u.skills || [],
+  headline: u.headline || null,
 });
 
 export const api = {
@@ -145,6 +252,76 @@ export const api = {
   },
   summary: async (): Promise<SummaryData> => {
     const res = await http.get("/me/summary");
+    return res.data.data;
+  },
+  quests: async (): Promise<Quest[]> => {
+    const res = await http.get("/quests");
+    return res.data.data || [];
+  },
+  goodFirstIssues: async (language = "All"): Promise<{ issues: GoodFirstIssue[]; rateLimited?: boolean }> => {
+    const res = await http.get("/discover/issues", { params: { language } });
+    return { issues: res.data.data || [], rateLimited: Boolean(res.data.rateLimited) };
+  },
+  bounties: async (opts?: { status?: string; difficulty?: string }): Promise<Bounty[]> => {
+    const res = await http.get("/bounties", { params: opts });
+    return res.data.data || [];
+  },
+  createBounty: async (payload: {
+    repoFullName: string;
+    issueUrl: string;
+    title: string;
+    description: string;
+    rewardAmount: number;
+    currency: "USD" | "INR";
+    difficulty: "Easy" | "Medium" | "Hard";
+    tags: string[];
+    featured?: boolean;
+  }): Promise<Bounty> => {
+    const res = await http.post("/bounties", payload);
+    return res.data.data;
+  },
+  claimBounty: async (id: string, payload: { prUrl: string; note?: string }): Promise<BountyClaim> => {
+    const res = await http.post(`/bounties/${id}/claim`, payload);
+    return res.data.data;
+  },
+  reviewBountyClaim: async (claimId: string, status: "APPROVED" | "REJECTED") => {
+    const res = await http.patch(`/bounties/claims/${claimId}`, { status });
+    return res.data.data;
+  },
+  talent: async (opts?: {
+    search?: string;
+    skill?: string;
+    openToWork?: boolean;
+    minScore?: number;
+  }): Promise<Array<User & { totalContributions: number }>> => {
+    const res = await http.get("/talent", {
+      params: {
+        search: opts?.search || undefined,
+        skill: opts?.skill || undefined,
+        openToWork: opts?.openToWork ? "true" : undefined,
+        minScore: opts?.minScore || undefined,
+      },
+    });
+    return res.data.data || [];
+  },
+  contactTalent: async (
+    username: string,
+    payload: { company: string; roleTitle: string; compensation?: string; message: string },
+  ) => {
+    const res = await http.post(`/talent/${encodeURIComponent(username)}/contact`, payload);
+    return res.data.data;
+  },
+  outreachInbox: async (): Promise<OutreachItem[]> => {
+    const res = await http.get("/outreach/inbox");
+    return res.data.data || [];
+  },
+  requestMonetizationPlan: async (payload: {
+    email: string;
+    plan: "pro" | "recruiter" | "sponsor";
+    orgName?: string;
+    notes?: string;
+  }) => {
+    const res = await http.post("/monetization/request", payload);
     return res.data.data;
   },
   leaderboard: async (opts?: {
@@ -207,6 +384,10 @@ export const api = {
   updateProfile: async (payload: {
     displayName?: string;
     bio?: string;
+    headline?: string;
+    skills?: string[];
+    openToWork?: boolean;
+    sponsorUrl?: string;
     avatarUrl?: string;
     visibility?: "public" | "private";
   }): Promise<User> => {
@@ -230,7 +411,12 @@ export const api = {
   markAllNotificationsRead: async () => {
     await http.patch("/notifications/read-all");
   },
-  stats: async (): Promise<{ users: number; contributions: number; communities: number }> => {
+  stats: async (): Promise<{
+    users: number;
+    contributions: number;
+    communities: number;
+    openBounties: number;
+  }> => {
     const res = await http.get("/stats");
     return res.data.data;
   },
@@ -248,6 +434,18 @@ export const api = {
   },
   adminToggleBlock: async (id: string, block: boolean) => {
     await http.patch(`/admin/users/${id}/${block ? "block" : "unblock"}`);
+  },
+  adminUpdateUserPlan: async (id: string, plan: "free" | "pro" | "recruiter") => {
+    const res = await http.patch(`/admin/users/${id}/plan`, { plan });
+    return res.data.data;
+  },
+  adminPlanRequests: async (): Promise<PlanRequestItem[]> => {
+    const res = await http.get("/admin/plan-requests");
+    return res.data.data || [];
+  },
+  adminUpdatePlanRequest: async (id: string, status: "APPROVED" | "DISMISSED") => {
+    const res = await http.patch(`/admin/plan-requests/${id}`, { status });
+    return res.data.data;
   },
   adminScoringRules: async (): Promise<ScoringRule[]> => {
     const res = await http.get("/admin/scoring-rules");
