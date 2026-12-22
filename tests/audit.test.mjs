@@ -124,6 +124,58 @@ test("Database migration preserves existing data and enforces new constraints in
   await db.close();
 });
 
+test("Full migration chain (000000000000_init -> 20261222_audit_hardening) recreates current Prisma schema cleanly", async () => {
+  const db = new PGlite();
+  try {
+    const initSql = fs.readFileSync(
+      path.join(ROOT, "prisma/migrations/000000000000_init/migration.sql"),
+      "utf8",
+    );
+    const auditSql = fs.readFileSync(
+      path.join(ROOT, "prisma/migrations/20261222_audit_hardening/migration.sql"),
+      "utf8",
+    );
+    await db.exec(initSql);
+    await db.exec(auditSql);
+
+    const tablesRes = await db.query(
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`,
+    );
+    assert.deepEqual(
+      tablesRes.rows.map((r) => r.table_name),
+      [
+        "Bounty",
+        "BountyClaim",
+        "Community",
+        "CommunityMessage",
+        "CommunityMessageReaction",
+        "Contribution",
+        "Notification",
+        "OutreachMessage",
+        "PlanRequest",
+        "QuestCompletion",
+        "RateLimit",
+        "Repository",
+        "ScoringRule",
+        "SyncLog",
+        "User",
+      ],
+    );
+
+    const userColsRes = await db.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'User'`,
+    );
+    for (const col of ["headline", "openToWork", "plan", "profileViews", "skills", "sponsorUrl"]) {
+      assert.ok(userColsRes.rows.some((r) => r.column_name === col), `Missing column ${col}`);
+    }
+
+    const lockToml = fs.readFileSync(path.join(ROOT, "prisma/migrations/migration_lock.toml"), "utf8");
+    assert.match(lockToml, /provider = "postgresql"/);
+  } finally {
+    await db.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 2. Build isolated bundle for Express API & Validators
 // ---------------------------------------------------------------------------
