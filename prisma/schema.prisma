@@ -32,29 +32,44 @@ enum SyncStatus {
 }
 
 model User {
-  id            String               @id @default(cuid())
-  githubId      String               @unique
-  username      String               @unique
-  displayName   String
-  avatarUrl     String
-  email         String?
-  accessToken   String
-  bio           String?
-  communityId   String?
-  community     Community?           @relation(fields: [communityId], references: [id])
-  score         Int                  @default(0)
-  isAdmin       Boolean              @default(false)
-  isBlocked     Boolean              @default(false)
-  visibility    Visibility           @default(public)
-  contributions Contribution[]
-  notifications Notification[]
-  syncLogs      SyncLog[]
-  messages      CommunityMessage[]
-  createdAt     DateTime             @default(now())
-  updatedAt     DateTime             @updatedAt
+  id               String                     @id @default(cuid())
+  githubId         String                     @unique
+  username         String                     @unique
+  displayName      String
+  avatarUrl        String
+  email            String?
+  accessToken      String
+  bio              String?
+  headline         String?
+  skills           String[]                   @default([])
+  openToWork       Boolean                    @default(false)
+  sponsorUrl       String?
+  plan             String                     @default("free")
+  profileViews     Int                        @default(0)
+  communityId      String?
+  community        Community?                 @relation(fields: [communityId], references: [id])
+  score            Int                        @default(0)
+  isAdmin          Boolean                    @default(false)
+  isBlocked        Boolean                    @default(false)
+  visibility       Visibility                 @default(public)
+  contributions    Contribution[]
+  notifications    Notification[]
+  syncLogs         SyncLog[]
+  messages         CommunityMessage[]
+  messageReactions CommunityMessageReaction[]
+  bountiesCreated  Bounty[]
+  bountyClaims     BountyClaim[]
+  outreachSent     OutreachMessage[]          @relation("OutreachSender")
+  outreachReceived OutreachMessage[]          @relation("OutreachRecipient")
+  planRequests     PlanRequest[]
+  questCompletions QuestCompletion[]
+  createdAt        DateTime                   @default(now())
+  updatedAt        DateTime                   @updatedAt
 
   @@index([score])
   @@index([communityId])
+  @@index([openToWork])
+  @@index([plan])
 }
 
 model Community {
@@ -68,17 +83,30 @@ model Community {
 }
 
 model CommunityMessage {
-  id          String    @id @default(cuid())
-  communityId String
-  community   Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
-  userId      String
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  channel     String    @default("general")
-  text        String
-  reactions   Int       @default(0)
-  createdAt   DateTime  @default(now())
+  id               String                     @id @default(cuid())
+  communityId      String
+  community        Community                  @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  userId           String
+  user             User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel          String                     @default("general")
+  text             String
+  reactions        Int                        @default(0)
+  messageReactions CommunityMessageReaction[]
+  createdAt        DateTime                   @default(now())
 
   @@index([communityId, channel])
+}
+
+model CommunityMessageReaction {
+  id        String           @id @default(cuid())
+  messageId String
+  message   CommunityMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime         @default(now())
+
+  @@unique([messageId, userId])
+  @@index([userId])
 }
 
 model Repository {
@@ -126,6 +154,8 @@ model Notification {
   message   String
   isRead    Boolean  @default(false)
   createdAt DateTime @default(now())
+
+  @@index([userId, isRead])
 }
 
 model SyncLog {
@@ -136,4 +166,94 @@ model SyncLog {
   startedAt    DateTime   @default(now())
   finishedAt   DateTime?
   errorMessage String?
+}
+
+model Bounty {
+  id           String        @id @default(cuid())
+  creatorId    String
+  creator      User          @relation(fields: [creatorId], references: [id], onDelete: Cascade)
+  repoFullName String
+  issueUrl     String
+  title        String
+  description  String
+  rewardAmount Int
+  currency     String        @default("USD")
+  difficulty   String        @default("Medium")
+  tags         String[]      @default([])
+  status       String        @default("OPEN")
+  featured     Boolean       @default(false)
+  claims       BountyClaim[]
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@index([status])
+  @@index([creatorId])
+}
+
+model BountyClaim {
+  id         String   @id @default(cuid())
+  bountyId   String
+  bounty     Bounty   @relation(fields: [bountyId], references: [id], onDelete: Cascade)
+  claimantId String
+  claimant   User     @relation(fields: [claimantId], references: [id], onDelete: Cascade)
+  prUrl      String
+  note       String?
+  status     String   @default("PENDING")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([bountyId, claimantId])
+  @@index([bountyId])
+  @@index([claimantId])
+}
+
+model OutreachMessage {
+  id           String   @id @default(cuid())
+  senderId     String
+  sender       User     @relation("OutreachSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipientId  String
+  recipient    User     @relation("OutreachRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  company      String
+  roleTitle    String
+  compensation String?
+  message      String
+  status       String   @default("SENT")
+  createdAt    DateTime @default(now())
+
+  @@index([recipientId])
+}
+
+model PlanRequest {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  email     String
+  plan      String
+  orgName   String?
+  notes     String?
+  status    String   @default("PENDING")
+  createdAt DateTime @default(now())
+
+  @@index([status])
+  @@index([userId])
+}
+
+model QuestCompletion {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  questId       String
+  pointsAwarded Int      @default(0)
+  completedAt   DateTime @default(now())
+
+  @@unique([userId, questId])
+  @@index([userId])
+}
+
+model RateLimit {
+  key     String   @id
+  count   Int      @default(1)
+  resetAt DateTime
+
+  @@index([resetAt])
 }

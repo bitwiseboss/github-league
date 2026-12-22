@@ -5,6 +5,8 @@ backend/node_modules
 # Build outputs
 dist
 backend/dist
+tests/.bundle
+tests/.tmp_*
 *.tsbuildinfo
 
 # Environment & secrets

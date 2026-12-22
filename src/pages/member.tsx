@@ -2,8 +2,8 @@ import React, { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Area, AreaChart, ResponsiveContainer, Tooltip, XAxis } from "recharts";
-import { Activity, ArrowRight, Bell, Check, CircleHelp, Copy, Loader2 } from "lucide-react";
-import { api, useAuth, useData, type User } from "../state/auth";
+import { Activity, ArrowRight, Bell, Briefcase, Check, CircleHelp, Copy, ExternalLink, Loader2, Sparkles } from "lucide-react";
+import { api, extractApiError, safeHref, useAuth, useData, type User } from "../state/auth";
 import { Heatmap, Pill, Skeleton, useToast } from "../components/ui";
 
 export function Dashboard() {
@@ -11,6 +11,7 @@ export function Dashboard() {
   const { user, refreshUser } = useAuth();
   const { data: items = [], isLoading: itemsLoading } = useData("contribs", api.contributions);
   const { data: summary, isLoading: summaryLoading } = useData("summary", api.summary);
+  const { data: quests = [] } = useData(["quests", user?.id], api.quests);
   const toast = useToast();
   const [syncing, setSyncing] = useState(false);
 
@@ -23,6 +24,7 @@ export function Dashboard() {
           refreshUser(),
           queryClient.invalidateQueries({ queryKey: ["contribs"] }),
           queryClient.invalidateQueries({ queryKey: ["summary"] }),
+          queryClient.invalidateQueries({ queryKey: ["quests"] }),
           queryClient.invalidateQueries({ queryKey: ["leaderboard"] }),
           queryClient.invalidateQueries({ queryKey: ["notifications"] }),
         ]);
@@ -32,9 +34,9 @@ export function Dashboard() {
       .finally(() => setSyncing(false));
   };
 
-  const lastSyncedLabel = summary?.lastSyncedAt
-    ? new Date(summary.lastSyncedAt).toLocaleString()
-    : "Not synced yet";
+  const badgeUrl = `${window.location.origin}/api/badge/${user?.username || "you"}.svg`;
+  const badgeMarkdown = `[![GitHub League](${badgeUrl})](${window.location.origin}/u/${user?.username || "you"})`;
+  const viewsVal = summary?.profileViews ?? user?.profileViews ?? null;
 
   return (
     <section className="page-content dashboard">
@@ -44,20 +46,33 @@ export function Dashboard() {
           <h1>Keep the momentum going.</h1>
           <p>
             Connected as <b>@{user?.username}</b>
-            {user?.communityName ? ` · ${user.communityName}` : ""}.
+            {user?.communityName ? ` · ${user.communityName}` : ""} ·{" "}
+            <Link to="/pricing" className="text-link">
+              Plan: {(user?.plan || "free").toUpperCase()}
+            </Link>
           </p>
         </div>
-        <button className="button dark" disabled={syncing} onClick={handleSync}>
-          {syncing ? <Loader2 className="spin" /> : <Activity size={17} />}{" "}
-          {syncing ? "Syncing GitHub…" : "Sync now"}
-        </button>
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <Link className="button ghost" to="/discover">
+            Find Good First Issues
+          </Link>
+          <button className="button dark" disabled={syncing} onClick={handleSync}>
+            {syncing ? <Loader2 className="spin" /> : <Activity size={17} />}{" "}
+            {syncing ? "Syncing GitHub…" : "Sync now"}
+          </button>
+        </div>
       </div>
+
       <div className="stat-grid">
         {[
-          ["Total score", (summary?.score ?? user?.score ?? 0).toLocaleString(), "External open-source pts"],
-          ["Current rank", `#${summary?.rank ?? user?.rank ?? 1}`, "Global standing"],
-          ["This week's points", `+${summary?.weeklyPoints ?? 0}`, "Last 7 days"],
-          ["GitHub sync", summary?.lastSyncedAt ? "Synced" : "Pending", lastSyncedLabel],
+          ["Total score", (summary?.score ?? user?.score ?? 0).toLocaleString(), `+${summary?.weeklyPoints ?? 0} pts this week`],
+          ["Current rank", `#${summary?.rank ?? user?.rank ?? 1}`, `${summary?.weeklyStreak ?? 0} week active streak`],
+          [
+            "Profile views",
+            viewsVal === null ? "Pro" : String(viewsVal),
+            viewsVal === null ? "Upgrade to Pro for visitor stats" : `${summary?.outreachCount ?? 0} recruiter messages`,
+          ],
+          ["Merged PRs", String(summary?.mergedPrs ?? 0), `${summary?.totalContributions ?? 0} synced items`],
         ].map(([label, value, meta], i) => (
           <article key={label} className="stat">
             <span>{label}</span>
@@ -66,6 +81,7 @@ export function Dashboard() {
           </article>
         ))}
       </div>
+
       <div className="dash-grid">
         <article className="panel heat">
           <Heatmap cells={summary?.heatmap} totalCount={summary?.totalContributions ?? 0} />
@@ -95,6 +111,58 @@ export function Dashboard() {
           </div>
         </article>
       </div>
+
+      <div className="dash-grid">
+        <article className="panel badge-embed-panel">
+          <div className="panel-title">
+            <div>
+              <span>Viral Proof-of-Work</span>
+              <h3>Embed in your GitHub Profile README</h3>
+            </div>
+            <button
+              className="button dark small"
+              onClick={() => {
+                navigator.clipboard?.writeText(badgeMarkdown);
+                toast.show("README Markdown copied!");
+              }}
+            >
+              <Copy size={14} /> Copy Markdown
+            </button>
+          </div>
+          {user && (
+            <img
+              src={`/api/badge/${user.username}.svg`}
+              alt="GitHub League SVG Badge"
+              className="badge-preview-img"
+            />
+          )}
+          <code className="badge-code">{badgeMarkdown}</code>
+        </article>
+
+        <article className="panel">
+          <div className="panel-title">
+            <div>
+              <span>Quests</span>
+              <h3>Next milestones</h3>
+            </div>
+            <Link to="/discover">
+              All quests <ArrowRight size={14} />
+            </Link>
+          </div>
+          <div className="mini-quests">
+            {quests.slice(0, 4).map((q) => (
+              <div className="mini-quest-row" key={q.id}>
+                <div>
+                  <b>{q.title}</b>
+                  <small>{q.rewardLabel}</small>
+                </div>
+                <Pill>{q.completed ? "Done" : `${q.progress}/${q.target}`}</Pill>
+              </div>
+            ))}
+          </div>
+        </article>
+      </div>
+
       <article className="panel activity-feed">
         <div className="panel-title">
           <div>
@@ -109,7 +177,7 @@ export function Dashboard() {
           <Skeleton />
         ) : items.length ? (
           items.slice(0, 5).map((c) => (
-            <a href={c.repoUrl} target="_blank" rel="noreferrer" className="activity-row" key={c.id}>
+            <a href={safeHref(c.repoUrl)} target="_blank" rel="noreferrer" className="activity-row" key={c.id}>
               <span className={"type " + c.type}>
                 {c.type === "PR" ? "↗" : c.type === "ISSUE" ? "!" : "✓"}
               </span>
@@ -124,7 +192,15 @@ export function Dashboard() {
           ))
         ) : (
           <div className="empty-state">
-            No external PRs, issues, or reviews synced yet. Click <b>Sync now</b> above to scan your public GitHub activity (contributions to repositories owned by other users/orgs earn points).
+            No external PRs, issues, or reviews synced yet. Visit{" "}
+            <Link to="/discover" className="text-link">
+              Explore &amp; Quests
+            </Link>{" "}
+            to pick a Good First Issue, or claim an open{" "}
+            <Link to="/bounties" className="text-link">
+              Bounty
+            </Link>
+            !
           </div>
         )}
       </article>
@@ -229,7 +305,7 @@ export function Contributions() {
           </div>
         ) : visible.length ? (
           visible.map((c) => (
-            <a href={c.repoUrl} target="_blank" rel="noreferrer" className="table-row" key={c.id}>
+            <a href={safeHref(c.repoUrl)} target="_blank" rel="noreferrer" className="table-row" key={c.id}>
               <span>
                 <b>{c.title}</b>
                 <small>{c.repoName}</small>
@@ -287,7 +363,11 @@ export function Profile({ editable = false }: { editable?: boolean }) {
   if ((user.totalContributions ?? 0) >= 5) badges.push("Active builder");
   if (user.score >= 50) badges.push("50+ league pts");
   if (user.communityName) badges.push("Community member");
+  if (user.openToWork) badges.push("Open to Work");
   if (badges.length === 0) badges.push("Joined GitHub League");
+
+  const badgeMarkdown = `[![GitHub League](${window.location.origin}/api/badge/${user.username}.svg)](${window.location.origin}/u/${user.username})`;
+  const safeSponsor = safeHref(user.sponsorUrl);
 
   return (
     <section className="page-content profile">
@@ -295,16 +375,26 @@ export function Profile({ editable = false }: { editable?: boolean }) {
       <div className="profile-header">
         <img src={user.avatarUrl} alt={user.username} />
         <div>
-          <Pill>{user.communityName || "Independent"}</Pill>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <Pill>{user.communityName || "Independent"}</Pill>
+            {user.openToWork && <Pill>Open to Work</Pill>}
+            {user.plan !== "free" && <Pill>{user.plan.toUpperCase()}</Pill>}
+          </div>
           <h1>{user.displayName}</h1>
           <p>
-            @{user.username} ·{" "}
-            <a href={user.githubUrl} target="_blank" rel="noreferrer">
+            @{user.username}
+            {user.headline ? ` · ${user.headline}` : ""} ·{" "}
+            <a href={safeHref(user.githubUrl)} target="_blank" rel="noreferrer">
               github.com/{user.username}
             </a>
           </p>
         </div>
         <div className="profile-actions">
+          {safeSponsor !== "#" && (
+            <a href={safeSponsor} target="_blank" rel="noreferrer" className="button lime">
+              <Sparkles size={15} /> Sponsor <ExternalLink size={13} />
+            </a>
+          )}
           {editable && (
             <button className="button ghost" onClick={() => setEditing(!editing)}>
               {editing ? "Cancel" : "Edit profile"}
@@ -324,11 +414,13 @@ export function Profile({ editable = false }: { editable?: boolean }) {
       {editing ? (
         <ProfileEditor
           user={user}
+          onError={(msg) => toast.show(msg)}
           done={async () => {
             setEditing(false);
             await Promise.all([
               refreshUser(),
               queryClient.invalidateQueries({ queryKey: ["profile", target] }),
+              queryClient.invalidateQueries({ queryKey: ["talent"] }),
             ]);
             toast.show("Profile updated");
           }}
@@ -338,12 +430,19 @@ export function Profile({ editable = false }: { editable?: boolean }) {
           <p className="bio">
             {user.bio || "Open-source developer connected to GitHub League."}
           </p>
+          {user.skills?.length > 0 && (
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "0 25px 22px" }}>
+              {user.skills.map((s) => (
+                <Pill key={s}>{s}</Pill>
+              ))}
+            </div>
+          )}
           <div className="stat-grid profile-stats">
             {[
               ["Current rank", "#" + user.rank],
               ["Total score", user.score.toLocaleString()],
               ["Merged PRs", String(user.mergedPrs ?? 0)],
-              ["Synced items", String(user.totalContributions ?? 0)],
+              ["Profile views", user.profileViews === null ? "Pro" : String(user.profileViews)],
             ].map(([a, b]) => (
               <article className="stat" key={a}>
                 <span>{a}</span>
@@ -356,12 +455,21 @@ export function Profile({ editable = false }: { editable?: boolean }) {
               <Heatmap cells={user.heatmap} totalCount={user.totalContributions ?? 0} />
             </article>
             <article className="panel badges">
-              <span>Achievements</span>
+              <span>Achievements &amp; Embeddable Badge</span>
               <div>
                 {badges.map((b) => (
                   <Pill key={b}>{b}</Pill>
                 ))}
               </div>
+              <button
+                className="button ghost small"
+                onClick={() => {
+                  navigator.clipboard?.writeText(badgeMarkdown);
+                  toast.show("README SVG badge Markdown copied!");
+                }}
+              >
+                <Copy size={14} /> Copy GitHub README Badge
+              </button>
             </article>
           </div>
         </>
@@ -375,8 +483,20 @@ export function Profile({ editable = false }: { editable?: boolean }) {
   );
 }
 
-export function ProfileEditor({ user, done }: { user: User; done: () => void | Promise<void> }) {
+export function ProfileEditor({
+  user,
+  done,
+  onError,
+}: {
+  user: User;
+  done: () => void | Promise<void>;
+  onError?: (msg: string) => void;
+}) {
   const [displayName, setDisplayName] = useState(user.displayName);
+  const [headline, setHeadline] = useState(user.headline || "");
+  const [skillsText, setSkillsText] = useState((user.skills || []).join(", "));
+  const [openToWork, setOpenToWork] = useState(Boolean(user.openToWork));
+  const [sponsorUrl, setSponsorUrl] = useState(user.sponsorUrl || "");
   const [bio, setBio] = useState(user.bio || "");
   const [avatarUrl, setAvatarUrl] = useState(user.avatarUrl);
   const [isPublic, setIsPublic] = useState(user.visibility === "public");
@@ -391,11 +511,21 @@ export function ProfileEditor({ user, done }: { user: User; done: () => void | P
         try {
           await api.updateProfile({
             displayName: displayName.trim(),
+            headline: headline.trim(),
+            skills: skillsText
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .slice(0, 12),
+            openToWork,
+            sponsorUrl: sponsorUrl.trim(),
             bio: bio.trim(),
             avatarUrl: avatarUrl.trim(),
             visibility: isPublic ? "public" : "private",
           });
           await done();
+        } catch (err) {
+          onError?.(extractApiError(err, "Check URLs (must start with https://) and try again."));
         } finally {
           setSaving(false);
         }
@@ -406,12 +536,42 @@ export function ProfileEditor({ user, done }: { user: User; done: () => void | P
         <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} required />
       </label>
       <label>
+        Headline (shown in Talent Pool &amp; README badge)
+        <input
+          value={headline}
+          onChange={(e) => setHeadline(e.target.value)}
+          placeholder="e.g. Full-Stack TypeScript & C++ Developer"
+        />
+      </label>
+      <label>
+        Skills (comma separated)
+        <input
+          value={skillsText}
+          onChange={(e) => setSkillsText(e.target.value)}
+          placeholder="e.g. React, TypeScript, C++, Node.js, Postgres"
+        />
+      </label>
+      <label>
+        Sponsor / Tip HTTPS URL (optional — GitHub Sponsors, BuyMeACoffee, etc.)
+        <input
+          type="url"
+          value={sponsorUrl}
+          onChange={(e) => setSponsorUrl(e.target.value)}
+          placeholder="https://github.com/sponsors/yourusername"
+        />
+      </label>
+      <label>
         Bio
         <textarea value={bio} onChange={(e) => setBio(e.target.value)} />
       </label>
       <label>
-        Avatar URL
-        <input value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} />
+        Avatar HTTPS URL
+        <input type="url" value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} />
+      </label>
+      <label className="switch-label">
+        Open to Work / Internships (consent to Talent Pool outreach){" "}
+        <input type="checkbox" checked={openToWork} onChange={(e) => setOpenToWork(e.target.checked)} />
+        <i />
       </label>
       <label className="switch-label">
         Public profile{" "}
@@ -431,6 +591,7 @@ export function SettingsPage() {
   const toast = useToast();
   const [modal, setModal] = useState("");
   const [isPublic, setIsPublic] = useState(user?.visibility !== "private");
+  const [openToWork, setOpenToWork] = useState(Boolean(user?.openToWork));
 
   return (
     <section className="page-content narrow">
@@ -443,7 +604,8 @@ export function SettingsPage() {
           <span>
             <b>@{user?.username}</b>
             <small>
-              Connected via GitHub OAuth · {user?.communityName || "No community selected"}
+              Connected via GitHub OAuth · {user?.communityName || "No community selected"} · Plan:{" "}
+              {(user?.plan || "free").toUpperCase()}
             </small>
           </span>
           <Link className="button ghost" to="/onboarding">
@@ -452,10 +614,15 @@ export function SettingsPage() {
         </div>
       </div>
       <div className="settings-card">
-        <h3>Privacy</h3>
+        <h3>Privacy &amp; Career</h3>
         <label className="switch-label">
           Show my profile on public leaderboards
           <input type="checkbox" checked={isPublic} onChange={(e) => setIsPublic(e.target.checked)} />
+          <i />
+        </label>
+        <label className="switch-label">
+          Open to internships, bounties &amp; recruiter outreach
+          <input type="checkbox" checked={openToWork} onChange={(e) => setOpenToWork(e.target.checked)} />
           <i />
         </label>
       </div>
@@ -469,7 +636,10 @@ export function SettingsPage() {
       <button
         className="button dark"
         onClick={async () => {
-          await api.updateProfile({ visibility: isPublic ? "public" : "private" });
+          await api.updateProfile({
+            visibility: isPublic ? "public" : "private",
+            openToWork,
+          });
           await refreshUser();
           toast.show("Preferences saved");
         }}
@@ -501,6 +671,7 @@ export function SettingsPage() {
 export function Notifications() {
   const queryClient = useQueryClient();
   const { data: notes = [], isLoading } = useData("notifications", api.notifications);
+  const { data: inbox = [] } = useData("outreach-inbox", api.outreachInbox);
 
   const markOne = async (id: string) => {
     await api.markNotificationRead(id);
@@ -522,13 +693,37 @@ export function Notifications() {
     <section className="page-content narrow">
       <div className="page-heading">
         <div>
-          <Pill>NOTIFICATIONS</Pill>
+          <Pill>NOTIFICATIONS &amp; INBOX</Pill>
           <h1>Stay in the loop.</h1>
         </div>
         <button className="button ghost" onClick={markAll} disabled={!notes.some((n) => !n.isRead)}>
           Mark all read
         </button>
       </div>
+
+      {inbox.length > 0 && (
+        <div style={{ marginBottom: 28 }}>
+          <h3 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Briefcase size={17} /> Recruiter &amp; Collaboration Inbox ({inbox.length})
+          </h3>
+          <div style={{ display: "grid", gap: 12 }}>
+            {inbox.map((msg) => (
+              <article className="panel" style={{ minHeight: 0 }} key={msg.id}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                  <div>
+                    <b>{msg.company}</b> · {msg.roleTitle}
+                    {msg.compensation ? ` (${msg.compensation})` : ""}
+                  </div>
+                  <Pill>@{msg.sender.username}</Pill>
+                </div>
+                <p style={{ margin: "10px 0 6px", color: "#475467", fontSize: 13 }}>{msg.message}</p>
+                <small style={{ color: "#98a2b3" }}>{new Date(msg.createdAt).toLocaleString()}</small>
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
+
       {isLoading ? (
         <Skeleton />
       ) : notes.length ? (
