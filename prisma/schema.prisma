@@ -63,6 +63,13 @@ model User {
   outreachReceived OutreachMessage[]          @relation("OutreachRecipient")
   planRequests     PlanRequest[]
   questCompletions QuestCompletion[]
+  collegesCreated  College[]                  @relation("CollegeCreator")
+  campusLeaguesCreated CampusLeague[]         @relation("CampusLeagueCreator")
+  campusRoles      CampusRole[]               @relation("CampusRoleUser")
+  campusRolesAssigned CampusRole[]            @relation("CampusRoleAssigner")
+  leagueEnrollments LeagueEnrollment[]
+  leagueInvitesCreated LeagueInvite[]         @relation("LeagueInviteCreator")
+  leagueSnapshotsFinalized CampusLeagueSnapshot[] @relation("LeagueSnapshotFinalizer")
   createdAt        DateTime                   @default(now())
   updatedAt        DateTime                   @updatedAt
 
@@ -256,4 +263,144 @@ model RateLimit {
   resetAt DateTime
 
   @@index([resetAt])
+}
+
+enum CampusRoleType {
+  FACULTY
+  COLLEGE_ADMIN
+}
+
+enum CampusLeagueStatus {
+  DRAFT
+  ACTIVE
+  COMPLETED
+  ARCHIVED
+}
+
+enum CampusPaymentStatus {
+  PENDING
+  CONFIRMED
+  WAIVED
+  REFUNDED
+}
+
+model College {
+  id                  String         @id @default(cuid())
+  name                String
+  slug                String         @unique
+  city                String?
+  website             String?
+  contactName         String?
+  contactEmail        String?
+  allowedEmailDomains String[]       @default([])
+  isActive            Boolean        @default(true)
+  createdById         String
+  createdBy           User           @relation("CollegeCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  leagues             CampusLeague[]
+  roles               CampusRole[]
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  @@index([isActive])
+  @@index([createdById])
+}
+
+model CampusLeague {
+  id                 String              @id @default(cuid())
+  collegeId          String
+  college            College             @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  name               String
+  slug               String              @unique
+  description        String?
+  packageName        String              @default("Campus League Starter")
+  priceInr           Int                 @default(10000)
+  maxStudents        Int                 @default(100)
+  startAt            DateTime
+  endAt              DateTime
+  status             CampusLeagueStatus  @default(DRAFT)
+  paymentStatus      CampusPaymentStatus @default(PENDING)
+  paymentConfirmedAt DateTime?
+  paymentNote        String?
+  createdById        String
+  createdBy          User                @relation("CampusLeagueCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  enrollments        LeagueEnrollment[]
+  invites            LeagueInvite[]
+  snapshot           CampusLeagueSnapshot?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  @@index([collegeId, status])
+  @@index([status, startAt, endAt])
+  @@index([paymentStatus])
+}
+
+model CampusRole {
+  id           String         @id @default(cuid())
+  collegeId    String
+  college      College        @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User           @relation("CampusRoleUser", fields: [userId], references: [id], onDelete: Cascade)
+  role         CampusRoleType
+  assignedById String?
+  assignedBy   User?          @relation("CampusRoleAssigner", fields: [assignedById], references: [id], onDelete: SetNull)
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  @@unique([collegeId, userId])
+  @@index([userId])
+  @@index([collegeId, role])
+}
+
+model LeagueInvite {
+  id          String             @id @default(cuid())
+  leagueId    String
+  league      CampusLeague       @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  code        String             @unique
+  label       String?
+  createdById String
+  createdBy   User               @relation("LeagueInviteCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  maxUses     Int?
+  usesCount   Int                @default(0)
+  expiresAt   DateTime?
+  isActive    Boolean            @default(true)
+  enrollments LeagueEnrollment[]
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  @@index([leagueId, isActive])
+  @@index([expiresAt])
+}
+
+model LeagueEnrollment {
+  id                      String       @id @default(cuid())
+  leagueId                String
+  league                  CampusLeague @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  userId                  String
+  user                    User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  inviteId                String?
+  invite                  LeagueInvite? @relation(fields: [inviteId], references: [id], onDelete: SetNull)
+  rollNumber              String?
+  department              String?
+  consentShareWithFaculty Boolean      @default(false)
+  consentAt               DateTime?
+  isActive                Boolean      @default(true)
+  enrolledAt              DateTime     @default(now())
+  updatedAt               DateTime     @updatedAt
+
+  @@unique([leagueId, userId])
+  @@index([userId])
+  @@index([leagueId, isActive])
+}
+
+model CampusLeagueSnapshot {
+  id            String       @id @default(cuid())
+  leagueId      String       @unique
+  league        CampusLeague @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  finalizedById String
+  finalizedBy   User         @relation("LeagueSnapshotFinalizer", fields: [finalizedById], references: [id], onDelete: Restrict)
+  finalizedAt   DateTime     @default(now())
+  summaryJson   Json
+  standingsJson Json
+
+  @@index([finalizedAt])
 }

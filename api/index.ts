@@ -3,7 +3,7 @@ import cookieParser from "cookie-parser";
 import cors from "cors";
 import axios from "axios";
 import crypto from "node:crypto";
-import type { User } from "@prisma/client";
+import type { CampusLeague, CampusRoleType, User } from "@prisma/client";
 import { z, ZodError, type ZodTypeAny } from "zod";
 import { ensureSeeded, prisma } from "./_lib/prisma.js";
 import { encrypt, getSessionSecret } from "./_lib/crypto.js";
@@ -14,13 +14,28 @@ import {
   searchGoodFirstIssues,
   syncUser,
 } from "./_lib/sync.js";
+import { computeLeagueAnalytics } from "./_lib/campusScoring.js";
+import {
+  SCORING_METHODOLOGY_NOTE,
+  buildLeagueReportCsv,
+  buildReportStandings,
+  buildReportSummary,
+  classifySyncFreshness,
+  safeCsvFilename,
+  type LeagueReportPayload,
+  type LeagueReportSummary,
+  type ReportStudentRow,
+} from "./_lib/campusReport.js";
 import {
   escXml,
   isAllowedOrigin,
   isBotUserAgent,
   isSafeHttpsUrl,
   isValidRepoFullName,
+  isValidSlug,
   normalizeDiscoverLanguage,
+  normalizeEmailDomain,
+  normalizeSlug,
   parseGitHubIssueUrl,
   parseGitHubPrUrl,
   truncateText,
@@ -30,6 +45,8 @@ declare global {
   namespace Express {
     interface Request {
       user?: User;
+      campusRole?: CampusRoleType | "GLOBAL_ADMIN";
+      campusLeague?: CampusLeague;
     }
   }
 }
@@ -120,6 +137,72 @@ const requireAdmin = (
   req.user?.isAdmin
     ? next()
     : next(new ApiError(403, "FORBIDDEN", "Administrator access is required"));
+
+const requireCollegeRole =
+  (allowed: CampusRoleType[]): express.RequestHandler =>
+  async (req, _res, next) => {
+    try {
+      if (!req.user) {
+        throw new ApiError(401, "UNAUTHENTICATED", "Sign in is required");
+      }
+      if (req.user.isAdmin) {
+        req.campusRole = "GLOBAL_ADMIN";
+        return next();
+      }
+      const collegeId = paramStr(req.params.collegeId);
+      if (!collegeId) {
+        throw new ApiError(400, "INVALID_COLLEGE", "College ID is required");
+      }
+      const assignment = await prisma.campusRole.findUnique({
+        where: { collegeId_userId: { collegeId, userId: req.user.id } },
+      });
+      if (!assignment || !allowed.includes(assignment.role)) {
+        throw new ApiError(403, "FORBIDDEN", "Campus role access is required for this college");
+      }
+      req.campusRole = assignment.role;
+      next();
+    } catch (e) {
+      next(e);
+    }
+  };
+
+const requireLeagueRole =
+  (allowed: CampusRoleType[]): express.RequestHandler =>
+  async (req, _res, next) => {
+    try {
+      if (!req.user) {
+        throw new ApiError(401, "UNAUTHENTICATED", "Sign in is required");
+      }
+      const leagueId = paramStr(req.params.leagueId);
+      if (!leagueId) {
+        throw new ApiError(400, "INVALID_LEAGUE", "League ID is required");
+      }
+      const league = await prisma.campusLeague.findUnique({ where: { id: leagueId } });
+      if (!league) {
+        if (req.user.isAdmin) {
+          throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+        }
+        // Return 403 for non-global-admins to avoid leaking whether other leagues exist
+        throw new ApiError(403, "FORBIDDEN", "Campus role access is required for this league");
+      }
+      if (req.user.isAdmin) {
+        req.campusRole = "GLOBAL_ADMIN";
+        req.campusLeague = league;
+        return next();
+      }
+      const assignment = await prisma.campusRole.findUnique({
+        where: { collegeId_userId: { collegeId: league.collegeId, userId: req.user.id } },
+      });
+      if (!assignment || !allowed.includes(assignment.role)) {
+        throw new ApiError(403, "FORBIDDEN", "Campus role access is required for this league");
+      }
+      req.campusRole = assignment.role;
+      req.campusLeague = league;
+      next();
+    } catch (e) {
+      next(e);
+    }
+  };
 
 const page = (q: unknown) => {
   const obj = q as Record<string, string>;
@@ -264,6 +347,32 @@ const messageLimit = createPersistentRateLimiter({
   max: 30,
 });
 
+const invitePreviewLimit = createPersistentRateLimiter({
+  prefix: "campus_invite_preview",
+  windowMs: 60_000,
+  max: 30,
+  keyGenerator: (r) => r.ip || "unknown",
+});
+
+const inviteJoinLimit = createPersistentRateLimiter({
+  prefix: "campus_invite_join",
+  windowMs: 15 * 60_000,
+  max: 15,
+});
+
+const reportExportLimit = createPersistentRateLimiter({
+  prefix: "campus_report_export",
+  windowMs: 60_000,
+  max: 20,
+});
+
+const SAFE_JOIN_RETURN_RE = /^\/join\/[A-Za-z0-9_-]{6,64}$/;
+const getSafeJoinReturn = (raw: unknown): string | null => {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return SAFE_JOIN_RETURN_RE.test(trimmed) ? trimmed : null;
+};
+
 const querySchema = z.object({
   query: z
     .object({ page: z.string().optional(), pageSize: z.string().optional() })
@@ -351,6 +460,18 @@ app.get("/auth/github", authLimit, (req, res) => {
     signed: true,
     maxAge: 10 * 60_000,
   });
+  const safeReturnTo = getSafeJoinReturn(req.query.returnTo);
+  if (safeReturnTo) {
+    res.cookie("oauth_return_to", safeReturnTo, {
+      httpOnly: true,
+      secure: isSecureCookie(req),
+      sameSite: "lax",
+      signed: true,
+      maxAge: 10 * 60_000,
+    });
+  } else {
+    res.clearCookie("oauth_return_to");
+  }
   res.redirect(
     `https://github.com/login/oauth/authorize?client_id=${GITHUB_CLIENT_ID}&redirect_uri=${encodeURIComponent(GITHUB_CALLBACK_URL)}&state=${state}&scope=${encodeURIComponent("read:user user:email")}`,
   );
@@ -443,7 +564,11 @@ app.get("/auth/github/callback", authLimit, async (req, res) => {
       maxAge: 7 * 86400_000,
     });
 
-    res.redirect("/auth/callback");
+    const returnTo = getSafeJoinReturn(req.signedCookies?.oauth_return_to);
+    res.clearCookie("oauth_return_to");
+    res.redirect(
+      returnTo ? `/auth/callback?next=${encodeURIComponent(returnTo)}` : "/auth/callback",
+    );
   } catch (e) {
     const message = e instanceof ApiError ? e.message : "GitHub sign-in failed";
     res.redirect(`/auth/callback?error=${encodeURIComponent(message)}`);
@@ -1760,6 +1885,1343 @@ app.get("/admin/reports", requireAuth, requireAdmin, (_q, res) =>
 
 app.patch("/admin/reports/:id/:action", requireAuth, requireAdmin, (_q, res) =>
   res.status(204).end(),
+);
+
+// ---------------------------------------------------------------------------
+// Campus Edition — Phase 1: Foundation (Colleges, Leagues, Tenant Roles)
+// ---------------------------------------------------------------------------
+const emailDomainListSchema = z
+  .array(z.string().min(3).max(120))
+  .max(20)
+  .transform((domains, ctx) => {
+    const normalized: string[] = [];
+    for (const raw of domains) {
+      const d = normalizeEmailDomain(raw);
+      if (!d) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid email domain: ${raw}`,
+        });
+        return z.NEVER;
+      }
+      if (!normalized.includes(d)) normalized.push(d);
+    }
+    return normalized;
+  });
+
+const collegeCreateSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  slug: z.string().trim().refine(isValidSlug, "Slug must be lowercase letters, numbers, and hyphens").transform(normalizeSlug),
+  city: z.string().trim().max(80).optional(),
+  website: z.union([httpsUrlSchema, z.literal("")]).optional().transform((v) => (v === "" ? null : v)),
+  contactName: z.string().trim().max(100).optional(),
+  contactEmail: z.union([z.string().email(), z.literal("")]).optional().transform((v) => (v === "" ? null : v)),
+  allowedEmailDomains: emailDomainListSchema.optional().default([]),
+});
+
+const collegeUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  city: z.string().trim().max(80).nullable().optional(),
+  website: z.union([httpsUrlSchema, z.literal(""), z.null()]).optional().transform((v) => (v === "" ? null : v)),
+  contactName: z.string().trim().max(100).nullable().optional(),
+  contactEmail: z.union([z.string().email(), z.literal(""), z.null()]).optional().transform((v) => (v === "" ? null : v)),
+  allowedEmailDomains: emailDomainListSchema.optional(),
+  isActive: z.boolean().optional(),
+});
+
+const campusLeagueCreateSchema = z.object({
+  name: z.string().trim().min(2).max(140),
+  slug: z.string().trim().refine(isValidSlug, "Slug must be lowercase letters, numbers, and hyphens").transform(normalizeSlug),
+  description: z.string().trim().max(600).optional(),
+  packageName: z.string().trim().min(2).max(80).optional().default("Campus League Starter"),
+  priceInr: z.coerce.number().int().min(0).max(10_000_000).optional().default(10000),
+  maxStudents: z.coerce.number().int().min(1).max(5000).optional().default(100),
+  startAt: z.coerce.date(),
+  endAt: z.coerce.date().optional(),
+  status: z.enum(["DRAFT", "ACTIVE", "COMPLETED", "ARCHIVED"]).optional().default("DRAFT"),
+  paymentStatus: z.enum(["PENDING", "CONFIRMED", "WAIVED", "REFUNDED"]).optional().default("PENDING"),
+  paymentNote: z.string().trim().max(400).optional(),
+});
+
+const campusLeagueUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(140).optional(),
+  description: z.string().trim().max(600).nullable().optional(),
+  packageName: z.string().trim().min(2).max(80).optional(),
+  priceInr: z.coerce.number().int().min(0).max(10_000_000).optional(),
+  maxStudents: z.coerce.number().int().min(1).max(5000).optional(),
+  startAt: z.coerce.date().optional(),
+  endAt: z.coerce.date().optional(),
+  status: z.enum(["DRAFT", "ACTIVE", "COMPLETED", "ARCHIVED"]).optional(),
+  paymentStatus: z.enum(["PENDING", "CONFIRMED", "WAIVED", "REFUNDED"]).optional(),
+  paymentNote: z.string().trim().max(400).nullable().optional(),
+});
+
+app.post("/admin/campus/colleges", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const body = collegeCreateSchema.parse(req.body);
+  try {
+    const college = await prisma.college.create({
+      data: {
+        name: body.name,
+        slug: body.slug,
+        city: body.city || null,
+        website: body.website ?? null,
+        contactName: body.contactName || null,
+        contactEmail: body.contactEmail ?? null,
+        allowedEmailDomains: body.allowedEmailDomains,
+        createdById: req.user!.id,
+      },
+    });
+    res.status(201).json({ data: college });
+  } catch (e: unknown) {
+    if ((e as { code?: string })?.code === "P2002") {
+      throw new ApiError(409, "DUPLICATE_SLUG", "A college with this slug already exists");
+    }
+    throw e;
+  }
+}));
+
+app.get("/admin/campus/colleges", requireAuth, requireAdmin, asyncHandler(async (_req, res) => {
+  const colleges = await prisma.college.findMany({
+    include: {
+      _count: { select: { leagues: true, roles: true } },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  res.json({ data: colleges });
+}));
+
+app.patch("/admin/campus/colleges/:collegeId", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const collegeId = paramStr(req.params.collegeId);
+  const body = collegeUpdateSchema.parse(req.body);
+  const existing = await prisma.college.findUnique({ where: { id: collegeId } });
+  if (!existing) throw new ApiError(404, "NOT_FOUND", "College not found");
+  const updated = await prisma.college.update({
+    where: { id: collegeId },
+    data: body,
+  });
+  res.json({ data: updated });
+}));
+
+app.post("/admin/campus/colleges/:collegeId/leagues", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const collegeId = paramStr(req.params.collegeId);
+  const college = await prisma.college.findUnique({ where: { id: collegeId } });
+  if (!college) throw new ApiError(404, "NOT_FOUND", "College not found");
+
+  const body = campusLeagueCreateSchema.parse(req.body);
+  const endAt = body.endAt ?? new Date(body.startAt.getTime() + 30 * 86400_000);
+  if (endAt <= body.startAt) {
+    throw new ApiError(400, "INVALID_DATE_RANGE", "League endAt must be after startAt");
+  }
+
+  try {
+    const league = await prisma.campusLeague.create({
+      data: {
+        collegeId,
+        name: body.name,
+        slug: body.slug,
+        description: body.description || null,
+        packageName: body.packageName,
+        priceInr: body.priceInr,
+        maxStudents: body.maxStudents,
+        startAt: body.startAt,
+        endAt,
+        status: body.status,
+        paymentStatus: body.paymentStatus,
+        paymentConfirmedAt: body.paymentStatus === "CONFIRMED" ? new Date() : null,
+        paymentNote: body.paymentNote || null,
+        createdById: req.user!.id,
+      },
+    });
+    res.status(201).json({ data: league });
+  } catch (e: unknown) {
+    if ((e as { code?: string })?.code === "P2002") {
+      throw new ApiError(409, "DUPLICATE_SLUG", "A campus league with this slug already exists");
+    }
+    throw e;
+  }
+}));
+
+app.get("/admin/campus/leagues", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const collegeId = typeof req.query.collegeId === "string" ? req.query.collegeId : undefined;
+  const status = typeof req.query.status === "string" ? req.query.status : undefined;
+  const leagues = await prisma.campusLeague.findMany({
+    where: {
+      ...(collegeId ? { collegeId } : {}),
+      ...(status && ["DRAFT", "ACTIVE", "COMPLETED", "ARCHIVED"].includes(status)
+        ? { status: status as "DRAFT" | "ACTIVE" | "COMPLETED" | "ARCHIVED" }
+        : {}),
+    },
+    include: {
+      college: { select: { id: true, name: true, slug: true } },
+      _count: { select: { enrollments: true, invites: true } },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  res.json({ data: leagues });
+}));
+
+app.patch("/admin/campus/leagues/:leagueId", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const leagueId = paramStr(req.params.leagueId);
+  const body = campusLeagueUpdateSchema.parse(req.body);
+  const existing = await prisma.campusLeague.findUnique({ where: { id: leagueId } });
+  if (!existing) throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+
+  const nextStart = body.startAt ?? existing.startAt;
+  const nextEnd = body.endAt ?? existing.endAt;
+  if (nextEnd <= nextStart) {
+    throw new ApiError(400, "INVALID_DATE_RANGE", "League endAt must be after startAt");
+  }
+
+  const paymentConfirmedAt =
+    body.paymentStatus === "CONFIRMED"
+      ? existing.paymentConfirmedAt ?? new Date()
+      : body.paymentStatus && body.paymentStatus !== "CONFIRMED"
+        ? null
+        : existing.paymentConfirmedAt;
+
+  const updated = await prisma.campusLeague.update({
+    where: { id: leagueId },
+    data: {
+      ...body,
+      paymentConfirmedAt,
+    },
+  });
+  res.json({ data: updated });
+}));
+
+app.post("/admin/campus/colleges/:collegeId/roles", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const collegeId = paramStr(req.params.collegeId);
+  const college = await prisma.college.findUnique({ where: { id: collegeId } });
+  if (!college) throw new ApiError(404, "NOT_FOUND", "College not found");
+
+  const body = z
+    .object({
+      userId: z.string().min(1).optional(),
+      username: z.string().trim().min(1).max(80).optional(),
+      role: z.enum(["FACULTY", "COLLEGE_ADMIN"]),
+    })
+    .refine((v) => Boolean(v.userId || v.username), "Provide either userId or username")
+    .parse(req.body);
+
+  const targetUser = body.userId
+    ? await prisma.user.findUnique({ where: { id: body.userId } })
+    : await prisma.user.findUnique({ where: { username: body.username! } });
+
+  if (!targetUser) throw new ApiError(404, "NOT_FOUND", "Target user not found");
+
+  const role = await prisma.campusRole.upsert({
+    where: { collegeId_userId: { collegeId, userId: targetUser.id } },
+    update: { role: body.role, assignedById: req.user!.id },
+    create: {
+      collegeId,
+      userId: targetUser.id,
+      role: body.role,
+      assignedById: req.user!.id,
+    },
+    include: {
+      user: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
+    },
+  });
+  res.status(201).json({ data: role });
+}));
+
+app.get("/admin/campus/colleges/:collegeId/roles", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const collegeId = paramStr(req.params.collegeId);
+  const roles = await prisma.campusRole.findMany({
+    where: { collegeId },
+    include: {
+      user: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  res.json({ data: roles });
+}));
+
+app.delete("/admin/campus/colleges/:collegeId/roles/:roleId", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const collegeId = paramStr(req.params.collegeId);
+  const roleId = paramStr(req.params.roleId);
+  const deleted = await prisma.campusRole.deleteMany({
+    where: { id: roleId, collegeId },
+  });
+  if (!deleted.count) throw new ApiError(404, "NOT_FOUND", "Campus role assignment not found");
+  res.status(204).end();
+}));
+
+// Tenant-scoped Campus Endpoints (FACULTY / COLLEGE_ADMIN / GLOBAL_ADMIN)
+app.get("/campus/my-colleges", requireAuth, asyncHandler(async (req, res) => {
+  if (req.user!.isAdmin) {
+    const colleges = await prisma.college.findMany({
+      include: { _count: { select: { leagues: true, roles: true } } },
+      orderBy: { createdAt: "desc" },
+    });
+    return res.json({
+      data: colleges.map((c) => ({ ...c, myRole: "GLOBAL_ADMIN" as const })),
+    });
+  }
+  const assignments = await prisma.campusRole.findMany({
+    where: { userId: req.user!.id },
+    include: {
+      college: { include: { _count: { select: { leagues: true, roles: true } } } },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  res.json({
+    data: assignments.map((a) => ({ ...a.college, myRole: a.role })),
+  });
+}));
+
+app.get(
+  "/campus/colleges/:collegeId",
+  requireAuth,
+  requireCollegeRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const college = await prisma.college.findUnique({
+      where: { id: paramStr(req.params.collegeId) },
+      include: { _count: { select: { leagues: true, roles: true } } },
+    });
+    if (!college) throw new ApiError(404, "NOT_FOUND", "College not found");
+    res.json({ data: { ...college, myRole: req.campusRole } });
+  }),
+);
+
+app.get(
+  "/campus/colleges/:collegeId/leagues",
+  requireAuth,
+  requireCollegeRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const leagues = await prisma.campusLeague.findMany({
+      where: { collegeId: paramStr(req.params.collegeId) },
+      include: { _count: { select: { enrollments: true, invites: true } } },
+      orderBy: { startAt: "desc" },
+    });
+    res.json({ data: leagues });
+  }),
+);
+
+app.get(
+  "/campus/leagues/:leagueId",
+  requireAuth,
+  requireLeagueRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const league = await prisma.campusLeague.findUnique({
+      where: { id: paramStr(req.params.leagueId) },
+      include: {
+        college: { select: { id: true, name: true, slug: true, allowedEmailDomains: true } },
+        _count: { select: { enrollments: true, invites: true } },
+      },
+    });
+    if (!league) throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+    res.json({ data: { ...league, myRole: req.campusRole } });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Campus Edition — Phase 2: Invitations & Consent Enrollment
+// ---------------------------------------------------------------------------
+const inviteCreateSchema = z.object({
+  label: z.string().trim().max(100).optional(),
+  maxUses: z.coerce.number().int().min(1).max(5000).nullable().optional(),
+  expiresAt: z.coerce.date().nullable().optional(),
+});
+
+const inviteJoinSchema = z.object({
+  rollNumber: z.string().trim().max(40).optional(),
+  department: z.string().trim().max(80).optional(),
+  consentShareWithFaculty: z.literal(true, {
+    errorMap: () => ({
+      message: "Explicit consent to share your league activity with faculty is required.",
+    }),
+  }),
+});
+
+function evaluateInviteStatus(
+  invite: { isActive: boolean; expiresAt: Date | null; usesCount: number; maxUses: number | null },
+  league: { status: string; maxStudents: number },
+  college: { isActive: boolean },
+  seatsUsed: number,
+): { valid: boolean; reason: string | null } {
+  if (!college.isActive) return { valid: false, reason: "COLLEGE_INACTIVE" };
+  if (league.status !== "ACTIVE") return { valid: false, reason: "LEAGUE_INACTIVE" };
+  if (!invite.isActive) return { valid: false, reason: "INVITE_REVOKED" };
+  if (invite.expiresAt && invite.expiresAt.getTime() <= Date.now()) {
+    return { valid: false, reason: "INVITE_EXPIRED" };
+  }
+  if (invite.maxUses !== null && invite.usesCount >= invite.maxUses) {
+    return { valid: false, reason: "INVITE_MAX_USES_REACHED" };
+  }
+  if (seatsUsed >= league.maxStudents) {
+    return { valid: false, reason: "LEAGUE_FULL" };
+  }
+  return { valid: true, reason: null };
+}
+
+function isEmailAllowedForDomains(email: string | null | undefined, allowedDomains: string[]): boolean {
+  if (!allowedDomains.length) return true;
+  if (!email) return false;
+  const parts = email.trim().toLowerCase().split("@");
+  if (parts.length !== 2 || !parts[1]) return false;
+  return allowedDomains.map((d) => d.toLowerCase()).includes(parts[1]);
+}
+
+app.post(
+  "/campus/leagues/:leagueId/invites",
+  requireAuth,
+  requireLeagueRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const body = inviteCreateSchema.parse(req.body);
+    if (body.expiresAt && body.expiresAt.getTime() <= Date.now()) {
+      throw new ApiError(400, "INVALID_EXPIRY", "Expiration date must be in the future");
+    }
+
+    const code = crypto.randomBytes(12).toString("base64url");
+    const invite = await prisma.leagueInvite.create({
+      data: {
+        leagueId: req.campusLeague!.id,
+        code,
+        label: body.label || null,
+        maxUses: body.maxUses ?? null,
+        expiresAt: body.expiresAt ?? null,
+        createdById: req.user!.id,
+      },
+      include: {
+        _count: { select: { enrollments: true } },
+      },
+    });
+    res.status(201).json({ data: invite });
+  }),
+);
+
+app.get(
+  "/campus/leagues/:leagueId/invites",
+  requireAuth,
+  requireLeagueRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const invites = await prisma.leagueInvite.findMany({
+      where: { leagueId: req.campusLeague!.id },
+      include: {
+        createdBy: { select: { id: true, username: true, displayName: true } },
+        _count: { select: { enrollments: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    res.json({ data: invites });
+  }),
+);
+
+app.patch(
+  "/campus/leagues/:leagueId/invites/:inviteId/revoke",
+  requireAuth,
+  requireLeagueRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const inviteId = paramStr(req.params.inviteId);
+    const updated = await prisma.leagueInvite.updateMany({
+      where: { id: inviteId, leagueId: req.campusLeague!.id },
+      data: { isActive: false },
+    });
+    if (!updated.count) {
+      throw new ApiError(404, "NOT_FOUND", "Invitation not found in this league");
+    }
+    const invite = await prisma.leagueInvite.findUniqueOrThrow({ where: { id: inviteId } });
+    res.json({ data: invite });
+  }),
+);
+
+// Public preview of an invitation (strictly non-PII metadata only)
+app.get("/campus/invites/:code", invitePreviewLimit, asyncHandler(async (req, res) => {
+  const code = paramStr(req.params.code).trim();
+  const invite = await prisma.leagueInvite.findUnique({
+    where: { code },
+    include: {
+      league: {
+        include: {
+          college: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+              city: true,
+              allowedEmailDomains: true,
+              isActive: true,
+            },
+          },
+          _count: { select: { enrollments: true } },
+        },
+      },
+    },
+  });
+
+  if (!invite) {
+    throw new ApiError(404, "INVITE_NOT_FOUND", "This invitation link is invalid.");
+  }
+
+  const seatsUsed = invite.league._count.enrollments;
+  const check = evaluateInviteStatus(invite, invite.league, invite.league.college, seatsUsed);
+
+  let alreadyEnrolled = false;
+  const viewerId = req.signedCookies?.session ? String(req.signedCookies.session) : null;
+  if (viewerId) {
+    const existing = await prisma.leagueEnrollment.findUnique({
+      where: { leagueId_userId: { leagueId: invite.leagueId, userId: viewerId } },
+      select: { id: true },
+    });
+    alreadyEnrolled = Boolean(existing);
+  }
+
+  res.json({
+    data: {
+      code: invite.code,
+      label: invite.label,
+      expiresAt: invite.expiresAt,
+      maxUses: invite.maxUses,
+      usesCount: invite.usesCount,
+      valid: check.valid,
+      reason: check.reason,
+      alreadyEnrolled,
+      league: {
+        id: invite.league.id,
+        name: invite.league.name,
+        slug: invite.league.slug,
+        description: invite.league.description,
+        packageName: invite.league.packageName,
+        startAt: invite.league.startAt,
+        endAt: invite.league.endAt,
+        status: invite.league.status,
+        maxStudents: invite.league.maxStudents,
+        seatsUsed,
+      },
+      college: {
+        name: invite.league.college.name,
+        slug: invite.league.college.slug,
+        city: invite.league.college.city,
+        allowedEmailDomains: invite.league.college.allowedEmailDomains,
+      },
+    },
+  });
+}));
+
+// Authenticated student enrollment with atomic maxUses enforcement and explicit consent
+app.post(
+  "/campus/invites/:code/join",
+  requireAuth,
+  inviteJoinLimit,
+  asyncHandler(async (req, res) => {
+    const code = paramStr(req.params.code).trim();
+    const body = inviteJoinSchema.parse(req.body);
+    const now = new Date();
+
+    try {
+      const enrollment = await prisma.$transaction(async (tx) => {
+        const invite = await tx.leagueInvite.findUnique({
+          where: { code },
+          include: {
+            league: {
+              include: {
+                college: {
+                  select: { id: true, name: true, isActive: true, allowedEmailDomains: true },
+                },
+              },
+            },
+          },
+        });
+
+        if (!invite) {
+          throw new ApiError(404, "INVITE_NOT_FOUND", "This invitation link is invalid.");
+        }
+        if (!invite.league.college.isActive) {
+          throw new ApiError(403, "COLLEGE_INACTIVE", "This college is currently inactive.");
+        }
+        if (invite.league.status !== "ACTIVE") {
+          throw new ApiError(
+            403,
+            "LEAGUE_INACTIVE",
+            "This campus league is not currently open for enrollment.",
+          );
+        }
+        if (!invite.isActive) {
+          throw new ApiError(400, "INVITE_REVOKED", "This invitation has been revoked.");
+        }
+        if (invite.expiresAt && invite.expiresAt.getTime() <= now.getTime()) {
+          throw new ApiError(400, "INVITE_EXPIRED", "This invitation has expired.");
+        }
+
+        if (!isEmailAllowedForDomains(req.user!.email, invite.league.college.allowedEmailDomains)) {
+          throw new ApiError(
+            403,
+            "INVALID_EMAIL_DOMAIN",
+            `Enrollment requires a verified email ending in: ${invite.league.college.allowedEmailDomains.map((d) => `@${d}`).join(", ")}`,
+          );
+        }
+
+        const existing = await tx.leagueEnrollment.findUnique({
+          where: { leagueId_userId: { leagueId: invite.leagueId, userId: req.user!.id } },
+        });
+        if (existing) {
+          throw new ApiError(
+            409,
+            "ALREADY_ENROLLED",
+            "You are already enrolled in this campus league.",
+          );
+        }
+
+        const enrolledCount = await tx.leagueEnrollment.count({
+          where: { leagueId: invite.leagueId, isActive: true },
+        });
+        if (enrolledCount >= invite.league.maxStudents) {
+          throw new ApiError(
+            409,
+            "LEAGUE_FULL",
+            "This campus league has reached its maximum student capacity.",
+          );
+        }
+
+        // Atomic conditional increment on usesCount prevents maxUses race conditions
+        const lockWhere =
+          invite.maxUses !== null
+            ? { id: invite.id, isActive: true, usesCount: { lt: invite.maxUses } }
+            : { id: invite.id, isActive: true };
+        const inviteLock = await tx.leagueInvite.updateMany({
+          where: lockWhere,
+          data: { usesCount: { increment: 1 } },
+        });
+        if (inviteLock.count !== 1) {
+          throw new ApiError(
+            409,
+            invite.maxUses !== null ? "INVITE_MAX_USES_REACHED" : "INVITE_REVOKED",
+            invite.maxUses !== null
+              ? "This invitation has reached its maximum number of uses."
+              : "This invitation is no longer active.",
+          );
+        }
+
+        return tx.leagueEnrollment.create({
+          data: {
+            leagueId: invite.leagueId,
+            userId: req.user!.id,
+            inviteId: invite.id,
+            rollNumber: body.rollNumber || null,
+            department: body.department || null,
+            consentShareWithFaculty: true,
+            consentAt: now,
+          },
+          select: {
+            id: true,
+            leagueId: true,
+            consentShareWithFaculty: true,
+            consentAt: true,
+            enrolledAt: true,
+            league: {
+              select: {
+                id: true,
+                name: true,
+                slug: true,
+                startAt: true,
+                endAt: true,
+                college: { select: { name: true, slug: true } },
+              },
+            },
+          },
+        });
+      });
+
+      res.status(201).json({ data: enrollment });
+    } catch (e: unknown) {
+      if ((e as { code?: string })?.code === "P2002") {
+        throw new ApiError(
+          409,
+          "ALREADY_ENROLLED",
+          "You are already enrolled in this campus league.",
+        );
+      }
+      throw e;
+    }
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Campus Edition — Phase 3: Fair 30-Day Leaderboard & Weekly Participation
+// ---------------------------------------------------------------------------
+async function loadLeagueAnalyticsData(leagueId: string, filterWeekNumber: number | null = null) {
+  const league = await prisma.campusLeague.findUnique({
+    where: { id: leagueId },
+    include: {
+      college: { select: { id: true, name: true, slug: true, city: true } },
+    },
+  });
+  if (!league) return null;
+
+  const enrollments = await prisma.leagueEnrollment.findMany({
+    where: { leagueId: league.id, isActive: true },
+    select: {
+      userId: true,
+      enrolledAt: true,
+      consentShareWithFaculty: true,
+      user: {
+        select: {
+          id: true,
+          username: true,
+          displayName: true,
+          avatarUrl: true,
+          isBlocked: true,
+        },
+      },
+    },
+  });
+
+  const userIds = enrollments.map((e) => e.userId);
+  const [contributions, rules] = await Promise.all([
+    userIds.length
+      ? prisma.contribution.findMany({
+          where: {
+            userId: { in: userIds },
+            createdAt: {
+              gte: league.startAt,
+              lte: league.endAt,
+            },
+          },
+          select: {
+            githubNodeId: true,
+            userId: true,
+            type: true,
+            status: true,
+            createdAt: true,
+            repository: { select: { ownerLogin: true } },
+          },
+        })
+      : Promise.resolve([]),
+    prisma.scoringRule.findMany({
+      select: { contributionType: true, status: true, points: true },
+    }),
+  ]);
+
+  const analytics = computeLeagueAnalytics({
+    league,
+    enrollments,
+    contributions,
+    rules,
+    filterWeekNumber,
+  });
+
+  return { league, analytics };
+}
+
+async function authorizeLeagueViewer(req: express.Request, leagueId: string) {
+  const league = await prisma.campusLeague.findUnique({ where: { id: leagueId } });
+  if (!league) {
+    if (req.user!.isAdmin) {
+      throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+    }
+    throw new ApiError(403, "FORBIDDEN", "Access to this campus league is denied");
+  }
+  if (req.user!.isAdmin) {
+    return { league, viewerRole: "GLOBAL_ADMIN" as const };
+  }
+  const role = await prisma.campusRole.findUnique({
+    where: { collegeId_userId: { collegeId: league.collegeId, userId: req.user!.id } },
+  });
+  if (role) {
+    return { league, viewerRole: role.role };
+  }
+  const enrollment = await prisma.leagueEnrollment.findUnique({
+    where: { leagueId_userId: { leagueId: league.id, userId: req.user!.id } },
+    select: { id: true, isActive: true },
+  });
+  if (enrollment?.isActive) {
+    return { league, viewerRole: "STUDENT" as const };
+  }
+  throw new ApiError(403, "FORBIDDEN", "Access to this campus league is denied");
+}
+
+app.get("/campus/my-enrollments", requireAuth, asyncHandler(async (req, res) => {
+  const enrollments = await prisma.leagueEnrollment.findMany({
+    where: { userId: req.user!.id, isActive: true },
+    select: {
+      id: true,
+      enrolledAt: true,
+      consentShareWithFaculty: true,
+      league: {
+        select: {
+          id: true,
+          name: true,
+          slug: true,
+          startAt: true,
+          endAt: true,
+          status: true,
+          college: { select: { id: true, name: true, slug: true, city: true } },
+        },
+      },
+    },
+    orderBy: { enrolledAt: "desc" },
+  });
+  res.json({ data: enrollments });
+}));
+
+app.get(
+  "/campus/leagues/:leagueId/leaderboard",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const leagueId = paramStr(req.params.leagueId);
+    const { viewerRole } = await authorizeLeagueViewer(req, leagueId);
+
+    const rawWeek = req.query.week;
+    let weekFilter: number | null = null;
+    if (typeof rawWeek === "string" && rawWeek !== "" && rawWeek !== "all") {
+      const parsed = Number(rawWeek);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new ApiError(400, "INVALID_WEEK", "Week filter must be a positive integer");
+      }
+      weekFilter = parsed;
+    }
+
+    const loaded = await loadLeagueAnalyticsData(leagueId, weekFilter);
+    if (!loaded) throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+
+    const { league, analytics } = loaded;
+    if (weekFilter !== null && weekFilter > analytics.weeks.length) {
+      throw new ApiError(400, "INVALID_WEEK", "Requested week exceeds league duration");
+    }
+
+    res.json({
+      data: {
+        league: {
+          id: league.id,
+          name: league.name,
+          slug: league.slug,
+          status: league.status,
+          startAt: league.startAt,
+          endAt: league.endAt,
+          college: league.college,
+        },
+        viewerRole,
+        selectedWeek: weekFilter,
+        weeks: analytics.weeks,
+        summary: analytics.summary,
+        entries: analytics.entries.map((e) => ({
+          rank: e.rank,
+          userId: e.userId,
+          username: e.username,
+          displayName: e.displayName,
+          avatarUrl: e.avatarUrl,
+          leaguePoints: e.leaguePoints,
+          eligibleContributions: e.eligibleContributions,
+          mergedPrs: e.mergedPrs,
+          openPrs: e.openPrs,
+          issues: e.issues,
+          reviews: e.reviews,
+          participationStatus: e.participationStatus,
+        })),
+      },
+    });
+  }),
+);
+
+async function loadStudentLastSyncMap(userIds: string[]): Promise<Map<string, Date>> {
+  const map = new Map<string, Date>();
+  if (!userIds.length) return map;
+  const logs = await prisma.syncLog.findMany({
+    where: { userId: { in: userIds }, status: "SUCCESS" },
+    select: { userId: true, finishedAt: true, startedAt: true },
+    orderBy: { startedAt: "desc" },
+  });
+  for (const log of logs) {
+    const dt = log.finishedAt ?? log.startedAt;
+    if (!dt) continue;
+    const prev = map.get(log.userId);
+    if (!prev || dt.getTime() > prev.getTime()) {
+      map.set(log.userId, dt);
+    }
+  }
+  return map;
+}
+
+app.get(
+  "/campus/leagues/:leagueId/participation",
+  requireAuth,
+  requireLeagueRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const loaded = await loadLeagueAnalyticsData(req.campusLeague!.id);
+    if (!loaded) throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+    const { league, analytics } = loaded;
+
+    const lastSyncMap = await loadStudentLastSyncMap(analytics.entries.map((e) => e.userId));
+    const snapshot = await prisma.campusLeagueSnapshot.findUnique({
+      where: { leagueId: league.id },
+      select: { id: true, finalizedAt: true },
+    });
+
+    const studentsWithSync = analytics.entries.map((e) => {
+      const lastSynced = lastSyncMap.get(e.userId) ?? null;
+      return {
+        ...e,
+        lastSyncedAt: lastSynced ? lastSynced.toISOString() : null,
+        syncFreshness: classifySyncFreshness(lastSynced),
+      };
+    });
+
+    res.json({
+      data: {
+        league: {
+          id: league.id,
+          name: league.name,
+          slug: league.slug,
+          status: league.status,
+          startAt: league.startAt,
+          endAt: league.endAt,
+          college: league.college,
+        },
+        myRole: req.campusRole,
+        isFinalized: Boolean(snapshot),
+        finalizedAt: snapshot?.finalizedAt?.toISOString() ?? null,
+        summary: analytics.summary,
+        weeklyTrends: analytics.weeks,
+        students: studentsWithSync,
+      },
+    });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Campus Edition — Phase 4: Final Reports, CSV Export & Standings Freeze
+// ---------------------------------------------------------------------------
+async function buildLiveLeagueReport(leagueId: string): Promise<LeagueReportPayload | null> {
+  const league = await prisma.campusLeague.findUnique({
+    where: { id: leagueId },
+    include: {
+      college: { select: { id: true, name: true, slug: true, city: true } },
+    },
+  });
+  if (!league) return null;
+
+  // Report exports include only active, explicitly consenting students
+  const enrollments = await prisma.leagueEnrollment.findMany({
+    where: { leagueId: league.id, isActive: true, consentShareWithFaculty: true },
+    select: {
+      userId: true,
+      enrolledAt: true,
+      consentShareWithFaculty: true,
+      user: {
+        select: {
+          id: true,
+          username: true,
+          displayName: true,
+          avatarUrl: true,
+          isBlocked: true,
+        },
+      },
+    },
+  });
+
+  const userIds = enrollments.map((e) => e.userId);
+  const [contributions, rules, lastSyncMap] = await Promise.all([
+    userIds.length
+      ? prisma.contribution.findMany({
+          where: {
+            userId: { in: userIds },
+            createdAt: { gte: league.startAt, lte: league.endAt },
+          },
+          select: {
+            githubNodeId: true,
+            userId: true,
+            type: true,
+            status: true,
+            createdAt: true,
+            repository: { select: { ownerLogin: true } },
+          },
+        })
+      : Promise.resolve([]),
+    prisma.scoringRule.findMany({
+      select: { contributionType: true, status: true, points: true },
+    }),
+    loadStudentLastSyncMap(userIds),
+  ]);
+
+  const now = new Date();
+  const analytics = computeLeagueAnalytics({ league, enrollments, contributions, rules, now });
+  const standings = buildReportStandings(analytics.entries, lastSyncMap, now);
+  const summary = buildReportSummary({
+    standings,
+    daysRemaining: analytics.summary.daysRemaining,
+  });
+
+  return {
+    isFinalized: false,
+    finalizedAt: null,
+    finalizedBy: null,
+    generatedAt: now.toISOString(),
+    league: {
+      id: league.id,
+      name: league.name,
+      slug: league.slug,
+      status: league.status,
+      packageName: league.packageName,
+      startAt: league.startAt.toISOString(),
+      endAt: league.endAt.toISOString(),
+      college: {
+        id: league.college.id,
+        name: league.college.name,
+        slug: league.college.slug,
+        city: league.college.city ?? null,
+      },
+    },
+    summary,
+    weeklyTrends: analytics.weeks,
+    standings,
+    methodologyNote: SCORING_METHODOLOGY_NOTE,
+  };
+}
+
+async function getLeagueReportOrSnapshot(leagueId: string): Promise<LeagueReportPayload | null> {
+  const snapshot = await prisma.campusLeagueSnapshot.findUnique({
+    where: { leagueId },
+    include: {
+      finalizedBy: { select: { id: true, username: true, displayName: true } },
+      league: {
+        include: {
+          college: { select: { id: true, name: true, slug: true, city: true } },
+        },
+      },
+    },
+  });
+
+  if (snapshot) {
+    const rawSummary = snapshot.summaryJson as {
+      summary: LeagueReportSummary;
+      weeklyTrends: LeagueReportPayload["weeklyTrends"];
+      methodologyNote?: string;
+    };
+    const standings = (snapshot.standingsJson as ReportStudentRow[]) || [];
+    return {
+      isFinalized: true,
+      finalizedAt: snapshot.finalizedAt.toISOString(),
+      finalizedBy: snapshot.finalizedBy,
+      generatedAt: snapshot.finalizedAt.toISOString(),
+      league: {
+        id: snapshot.league.id,
+        name: snapshot.league.name,
+        slug: snapshot.league.slug,
+        status: snapshot.league.status,
+        packageName: snapshot.league.packageName,
+        startAt: snapshot.league.startAt.toISOString(),
+        endAt: snapshot.league.endAt.toISOString(),
+        college: {
+          id: snapshot.league.college.id,
+          name: snapshot.league.college.name,
+          slug: snapshot.league.college.slug,
+          city: snapshot.league.college.city ?? null,
+        },
+      },
+      summary: rawSummary.summary,
+      weeklyTrends: rawSummary.weeklyTrends || [],
+      standings,
+      methodologyNote: rawSummary.methodologyNote || SCORING_METHODOLOGY_NOTE,
+    };
+  }
+
+  return buildLiveLeagueReport(leagueId);
+}
+
+app.get(
+  "/campus/leagues/:leagueId/report",
+  requireAuth,
+  requireLeagueRole(["FACULTY", "COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const report = await getLeagueReportOrSnapshot(req.campusLeague!.id);
+    if (!report) throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ data: report });
+  }),
+);
+
+app.get(
+  "/campus/leagues/:leagueId/report.csv",
+  requireAuth,
+  requireLeagueRole(["FACULTY", "COLLEGE_ADMIN"]),
+  reportExportLimit,
+  asyncHandler(async (req, res) => {
+    const report = await getLeagueReportOrSnapshot(req.campusLeague!.id);
+    if (!report) throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+
+    const csv = buildLeagueReportCsv(report);
+    const filename = safeCsvFilename(report.league.slug);
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(csv);
+  }),
+);
+
+app.post(
+  "/campus/leagues/:leagueId/finalize",
+  requireAuth,
+  requireLeagueRole(["COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const leagueId = req.campusLeague!.id;
+    const body = z
+      .object({
+        confirmEarlyFinalize: z.boolean().optional().default(false),
+      })
+      .parse(req.body ?? {});
+
+    try {
+      const finalized = await prisma.$transaction(async (tx) => {
+        const currentLeague = await tx.campusLeague.findUnique({ where: { id: leagueId } });
+        if (!currentLeague) {
+          throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+        }
+        if (currentLeague.status === "ARCHIVED") {
+          throw new ApiError(400, "LEAGUE_ARCHIVED", "Archived leagues cannot be finalized.");
+        }
+
+        const existing = await tx.campusLeagueSnapshot.findUnique({
+          where: { leagueId },
+          select: { id: true, finalizedAt: true },
+        });
+        if (existing) {
+          throw new ApiError(
+            409,
+            "ALREADY_FINALIZED",
+            "This campus league has already been finalized and its snapshot is locked.",
+          );
+        }
+
+        if (Date.now() < currentLeague.endAt.getTime() && !body.confirmEarlyFinalize) {
+          throw new ApiError(
+            400,
+            "EARLY_FINALIZE_CONFIRMATION_REQUIRED",
+            "This league has not ended yet. Pass confirmEarlyFinalize: true to intentionally freeze standings early.",
+          );
+        }
+
+        const liveReport = await buildLiveLeagueReport(leagueId);
+        if (!liveReport) {
+          throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+        }
+
+        const snapshot = await tx.campusLeagueSnapshot.create({
+          data: {
+            leagueId,
+            finalizedById: req.user!.id,
+            summaryJson: {
+              summary: liveReport.summary,
+              weeklyTrends: liveReport.weeklyTrends,
+              methodologyNote: liveReport.methodologyNote,
+            },
+            standingsJson: liveReport.standings,
+          },
+          include: {
+            finalizedBy: { select: { id: true, username: true, displayName: true } },
+          },
+        });
+
+        await tx.campusLeague.update({
+          where: { id: leagueId },
+          data: { status: "COMPLETED" },
+        });
+
+        return {
+          ...liveReport,
+          isFinalized: true,
+          finalizedAt: snapshot.finalizedAt.toISOString(),
+          finalizedBy: snapshot.finalizedBy,
+          generatedAt: snapshot.finalizedAt.toISOString(),
+          league: { ...liveReport.league, status: "COMPLETED" },
+        };
+      });
+
+      res.status(201).json({ data: finalized });
+    } catch (e: unknown) {
+      if ((e as { code?: string })?.code === "P2002") {
+        throw new ApiError(
+          409,
+          "ALREADY_FINALIZED",
+          "This campus league has already been finalized and its snapshot is locked.",
+        );
+      }
+      throw e;
+    }
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Campus Edition — Phase 5: Pilot Operations & College-Admin Faculty Scopes
+// ---------------------------------------------------------------------------
+app.get("/admin/campus/overview", requireAuth, requireAdmin, asyncHandler(async (_req, res) => {
+  const now = new Date();
+  const [colleges, leagues] = await Promise.all([
+    prisma.college.findMany({
+      include: { _count: { select: { leagues: true, roles: true } } },
+      orderBy: { createdAt: "desc" },
+    }),
+    prisma.campusLeague.findMany({
+      include: {
+        college: { select: { id: true, name: true, slug: true, isActive: true } },
+        snapshot: { select: { id: true, finalizedAt: true } },
+        _count: { select: { enrollments: true, invites: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    }),
+  ]);
+
+  const totalEnrollments = leagues.reduce((sum, l) => sum + l._count.enrollments, 0);
+  const needsAttention = leagues
+    .map((l) => {
+      const reasons: string[] = [];
+      if (l.paymentStatus === "PENDING" && l.status !== "ARCHIVED") {
+        reasons.push("PAYMENT_PENDING");
+      }
+      if (l.status === "ACTIVE" && l.endAt.getTime() < now.getTime() && !l.snapshot) {
+        reasons.push("READY_TO_FINALIZE");
+      }
+      if (l.status === "ACTIVE" && l._count.enrollments === 0) {
+        reasons.push("NO_ENROLLMENTS");
+      }
+      if (!l.college.isActive && l.status === "ACTIVE") {
+        reasons.push("COLLEGE_INACTIVE");
+      }
+      return reasons.length ? { id: l.id, name: l.name, collegeName: l.college.name, reasons } : null;
+    })
+    .filter(Boolean);
+
+  res.json({
+    data: {
+      collegesTotal: colleges.length,
+      collegesActive: colleges.filter((c) => c.isActive).length,
+      leaguesTotal: leagues.length,
+      leaguesActive: leagues.filter((l) => l.status === "ACTIVE").length,
+      leaguesFinalized: leagues.filter((l) => Boolean(l.snapshot)).length,
+      paymentsConfirmed: leagues.filter((l) => l.paymentStatus === "CONFIRMED" || l.paymentStatus === "WAIVED").length,
+      paymentsPending: leagues.filter((l) => l.paymentStatus === "PENDING").length,
+      totalEnrollments,
+      needsAttention,
+    },
+  });
+}));
+
+app.get(
+  "/campus/colleges/:collegeId/roles",
+  requireAuth,
+  requireCollegeRole(["COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const collegeId = paramStr(req.params.collegeId);
+    const roles = await prisma.campusRole.findMany({
+      where: { collegeId },
+      include: {
+        user: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    res.json({ data: roles });
+  }),
+);
+
+app.post(
+  "/campus/colleges/:collegeId/roles",
+  requireAuth,
+  requireCollegeRole(["COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const collegeId = paramStr(req.params.collegeId);
+    const body = z
+      .object({
+        username: z.string().trim().min(1).max(80),
+        role: z.enum(["FACULTY", "COLLEGE_ADMIN"]).default("FACULTY"),
+      })
+      .parse(req.body);
+
+    // College admins may only manage FACULTY; only global founder-admin can assign COLLEGE_ADMIN
+    if (body.role === "COLLEGE_ADMIN" && !req.user!.isAdmin) {
+      throw new ApiError(
+        403,
+        "FORBIDDEN",
+        "Only platform administrators can assign COLLEGE_ADMIN permissions.",
+      );
+    }
+
+    const targetUser = await prisma.user.findUnique({ where: { username: body.username } });
+    if (!targetUser) throw new ApiError(404, "NOT_FOUND", "GitHub user not found on GitHub League.");
+
+    const existing = await prisma.campusRole.findUnique({
+      where: { collegeId_userId: { collegeId, userId: targetUser.id } },
+    });
+    if (existing && existing.role === "COLLEGE_ADMIN" && !req.user!.isAdmin) {
+      throw new ApiError(403, "FORBIDDEN", "Cannot modify an existing COLLEGE_ADMIN role.");
+    }
+
+    const created = await prisma.campusRole.upsert({
+      where: { collegeId_userId: { collegeId, userId: targetUser.id } },
+      update: { role: body.role, assignedById: req.user!.id },
+      create: {
+        collegeId,
+        userId: targetUser.id,
+        role: body.role,
+        assignedById: req.user!.id,
+      },
+      include: {
+        user: { select: { id: true, username: true, displayName: true, avatarUrl: true } },
+      },
+    });
+    res.status(201).json({ data: created });
+  }),
+);
+
+app.delete(
+  "/campus/colleges/:collegeId/roles/:roleId",
+  requireAuth,
+  requireCollegeRole(["COLLEGE_ADMIN"]),
+  asyncHandler(async (req, res) => {
+    const collegeId = paramStr(req.params.collegeId);
+    const roleId = paramStr(req.params.roleId);
+    const target = await prisma.campusRole.findFirst({ where: { id: roleId, collegeId } });
+    if (!target) throw new ApiError(404, "NOT_FOUND", "Role assignment not found in this college");
+
+    if (target.role === "COLLEGE_ADMIN" && !req.user!.isAdmin) {
+      throw new ApiError(403, "FORBIDDEN", "Only platform administrators can remove a COLLEGE_ADMIN.");
+    }
+
+    await prisma.campusRole.deleteMany({ where: { id: roleId, collegeId } });
+    res.status(204).end();
+  }),
+);
+
+app.get(
+  "/campus/leagues/:leagueId/me",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const leagueId = paramStr(req.params.leagueId);
+    const enrollment = await prisma.leagueEnrollment.findUnique({
+      where: { leagueId_userId: { leagueId, userId: req.user!.id } },
+      select: { id: true, isActive: true, enrolledAt: true, consentShareWithFaculty: true },
+    });
+    if (!enrollment?.isActive) {
+      throw new ApiError(403, "NOT_ENROLLED", "You are not enrolled in this campus league");
+    }
+
+    const loaded = await loadLeagueAnalyticsData(leagueId);
+    if (!loaded) throw new ApiError(404, "NOT_FOUND", "Campus league not found");
+    const { league, analytics } = loaded;
+    const me = analytics.entries.find((e) => e.userId === req.user!.id) || null;
+    if (!me) {
+      throw new ApiError(404, "NOT_FOUND", "Student record not available in this league");
+    }
+
+    res.json({
+      data: {
+        league: {
+          id: league.id,
+          name: league.name,
+          slug: league.slug,
+          status: league.status,
+          startAt: league.startAt,
+          endAt: league.endAt,
+          college: league.college,
+        },
+        daysRemaining: analytics.summary.daysRemaining,
+        totalEnrolled: analytics.summary.totalEnrolled,
+        weeks: analytics.weeks,
+        student: me,
+      },
+    });
+  }),
 );
 
 app.use(

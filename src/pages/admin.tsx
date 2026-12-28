@@ -1,13 +1,14 @@
 import React, { useState } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bell, Check, DollarSign, Github, LayoutDashboard, LogOut, Users, Zap } from "lucide-react";
-import { api, useAuth, useData, type Community, type Entry, type ScoringRule } from "../state/auth";
+import { Bell, Building2, Check, DollarSign, Github, LayoutDashboard, LogOut, Users, Zap } from "lucide-react";
+import { api, extractApiError, useAuth, useData, type Community, type Entry, type ScoringRule } from "../state/auth";
 import { Pill, useToast } from "../components/ui";
 import { Modal } from "./member";
 
 const adminLinks: Array<[string, string, React.ElementType]> = [
   ["Overview", "/admin", LayoutDashboard],
+  ["Campus Edition", "/admin/campus", Building2],
   ["Communities", "/admin/communities", Users],
   ["Developers", "/admin/users", Users],
   ["Scoring rules", "/admin/scoring", Zap],
@@ -324,6 +325,269 @@ export function Reports() {
         </>
       ))}
     />
+  );
+}
+
+export function AdminCampusPage() {
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const { data: overview } = useData("admin-campus-overview", api.adminCampusOverview);
+  const { data: colleges = [] } = useData("admin-campus-colleges", api.adminCampusColleges);
+  const { data: leagues = [] } = useData("admin-campus-leagues", api.adminCampusLeagues);
+
+  const [colName, setColName] = useState("");
+  const [colSlug, setColSlug] = useState("");
+  const [colCity, setColCity] = useState("");
+  const [colDomains, setColDomains] = useState("");
+
+  const [lgCollegeId, setLgCollegeId] = useState("");
+  const [lgName, setLgName] = useState("");
+  const [lgSlug, setLgSlug] = useState("");
+  const [lgStart, setLgStart] = useState(new Date().toISOString().slice(0, 10));
+
+  const [roleCollegeId, setRoleCollegeId] = useState("");
+  const [roleUsername, setRoleUsername] = useState("");
+  const [roleType, setRoleType] = useState<"COLLEGE_ADMIN" | "FACULTY">("COLLEGE_ADMIN");
+
+  const refreshAll = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["admin-campus-overview"] }),
+      queryClient.invalidateQueries({ queryKey: ["admin-campus-colleges"] }),
+      queryClient.invalidateQueries({ queryKey: ["admin-campus-leagues"] }),
+    ]);
+
+  const createCollege = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.adminCampusCreateCollege({
+        name: colName.trim(),
+        slug: colSlug.trim().toLowerCase(),
+        city: colCity.trim() || undefined,
+        allowedEmailDomains: colDomains
+          .split(",")
+          .map((d) => d.trim())
+          .filter(Boolean),
+      });
+      setColName("");
+      setColSlug("");
+      setColCity("");
+      setColDomains("");
+      await refreshAll();
+      toast.show("College created");
+    } catch (err) {
+      toast.show(extractApiError(err, "Could not create college"));
+    }
+  };
+
+  const createLeague = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetCollege = lgCollegeId || colleges[0]?.id;
+    if (!targetCollege) return;
+    try {
+      await api.adminCampusCreateLeague(targetCollege, {
+        name: lgName.trim(),
+        slug: lgSlug.trim().toLowerCase(),
+        startAt: new Date(`${lgStart}T00:00:00.000Z`).toISOString(),
+        maxStudents: 100,
+        priceInr: 10000,
+        paymentStatus: "PENDING",
+        status: "DRAFT",
+      });
+      setLgName("");
+      setLgSlug("");
+      await refreshAll();
+      toast.show("30-day Campus League Starter created");
+    } catch (err) {
+      toast.show(extractApiError(err, "Could not create league"));
+    }
+  };
+
+  const assignRole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetCollege = roleCollegeId || colleges[0]?.id;
+    if (!targetCollege) return;
+    try {
+      await api.adminCampusAssignRole(targetCollege, {
+        username: roleUsername.trim().replace(/^@/, ""),
+        role: roleType,
+      });
+      setRoleUsername("");
+      await refreshAll();
+      toast.show(`Assigned ${roleType}`);
+    } catch (err) {
+      toast.show(extractApiError(err, "Could not assign role"));
+    }
+  };
+
+  const updateLeague = async (
+    id: string,
+    payload: { status?: "DRAFT" | "ACTIVE" | "COMPLETED" | "ARCHIVED"; paymentStatus?: "PENDING" | "CONFIRMED" | "WAIVED" },
+  ) => {
+    try {
+      await api.adminCampusUpdateLeague(id, payload);
+      await refreshAll();
+      toast.show("League updated");
+    } catch (err) {
+      toast.show(extractApiError(err, "Could not update league"));
+    }
+  };
+
+  const toggleCollege = async (id: string, isActive: boolean) => {
+    try {
+      await api.adminCampusUpdateCollege(id, { isActive });
+      await refreshAll();
+      toast.show(isActive ? "College activated" : "College deactivated");
+    } catch (err) {
+      toast.show(extractApiError(err, "Could not update college"));
+    }
+  };
+
+  return (
+    <section className="admin-page">
+      <Pill>FOUNDER CAMPUS OPERATIONS</Pill>
+      <h1>Campus Edition Pilot Control</h1>
+
+      <div className="stat-grid">
+        {[
+          ["Colleges", `${overview?.collegesActive ?? 0} / ${overview?.collegesTotal ?? 0}`, "Active / Total"],
+          ["Active Leagues", String(overview?.leaguesActive ?? 0), `${overview?.leaguesFinalized ?? 0} finalized`],
+          ["Payments Confirmed", String(overview?.paymentsConfirmed ?? 0), `${overview?.paymentsPending ?? 0} pending`],
+          ["Total Enrollments", String(overview?.totalEnrollments ?? 0), "Across all campus leagues"],
+        ].map(([a, b, c]) => (
+          <article className="stat" key={a}>
+            <span>{a}</span>
+            <strong>{b}</strong>
+            <small>{c}</small>
+          </article>
+        ))}
+      </div>
+
+      {overview?.needsAttention?.length > 0 && (
+        <div className="panel" style={{ marginTop: 18 }}>
+          <h3 style={{ margin: "0 0 8px" }}>Leagues Needing Attention</h3>
+          <div style={{ display: "grid", gap: 8 }}>
+            {overview.needsAttention.map((item: { id: string; name: string; collegeName: string; reasons: string[] }) => (
+              <div key={item.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
+                <span>
+                  <b>{item.name}</b> — {item.collegeName}
+                </span>
+                <span style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {item.reasons.map((r) => (
+                    <Pill key={r}>{r.replace(/_/g, " ")}</Pill>
+                  ))}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="dash-grid" style={{ marginTop: 20 }}>
+        <form className="form-card" onSubmit={createCollege} style={{ gap: 10 }}>
+          <h3>Register College</h3>
+          <input value={colName} onChange={(e) => setColName(e.target.value)} placeholder="College name" required />
+          <input value={colSlug} onChange={(e) => setColSlug(e.target.value)} placeholder="slug (e.g. jecrc-jaipur)" required />
+          <input value={colCity} onChange={(e) => setColCity(e.target.value)} placeholder="City (optional)" />
+          <input value={colDomains} onChange={(e) => setColDomains(e.target.value)} placeholder="Allowed domains (optional, comma separated)" />
+          <button className="button dark">Create College</button>
+        </form>
+
+        <form className="form-card" onSubmit={createLeague} style={{ gap: 10 }}>
+          <h3>Create 30-Day Starter League (₹10,000)</h3>
+          <select value={lgCollegeId || colleges[0]?.id || ""} onChange={(e) => setLgCollegeId(e.target.value)} required>
+            {colleges.map((c) => (
+              <option key={c.id} value={c.id}>{c.name}</option>
+            ))}
+          </select>
+          <input value={lgName} onChange={(e) => setLgName(e.target.value)} placeholder="League name" required />
+          <input value={lgSlug} onChange={(e) => setLgSlug(e.target.value)} placeholder="slug (e.g. jecrc-spring-2027)" required />
+          <input type="date" value={lgStart} onChange={(e) => setLgStart(e.target.value)} required />
+          <button className="button dark" disabled={!colleges.length}>Create League</button>
+        </form>
+      </div>
+
+      <form className="form-card" onSubmit={assignRole} style={{ marginTop: 18, gap: 10 }}>
+        <h3>Assign College Admin / Faculty</h3>
+        <div className="campus-invite-fields">
+          <select value={roleCollegeId || colleges[0]?.id || ""} onChange={(e) => setRoleCollegeId(e.target.value)}>
+            {colleges.map((c) => (
+              <option key={c.id} value={c.id}>{c.name}</option>
+            ))}
+          </select>
+          <input value={roleUsername} onChange={(e) => setRoleUsername(e.target.value)} placeholder="GitHub username" required />
+          <select value={roleType} onChange={(e) => setRoleType(e.target.value as "COLLEGE_ADMIN" | "FACULTY")}>
+            <option value="COLLEGE_ADMIN">COLLEGE_ADMIN</option>
+            <option value="FACULTY">FACULTY</option>
+          </select>
+        </div>
+        <button className="button dark" disabled={!colleges.length}>Assign Role</button>
+      </form>
+
+      <div className="data-table admin-table" style={{ marginTop: 22 }}>
+        <div className="table-head">
+          <span>College</span>
+          <span>Domains</span>
+          <span>Leagues</span>
+          <span>Status</span>
+          <span>Action</span>
+        </div>
+        {colleges.map((c) => (
+          <div className="table-row" key={c.id}>
+            <span>
+              <b>{c.name}</b>
+              <small>{c.slug}</small>
+            </span>
+            <span>{c.allowedEmailDomains?.length ? c.allowedEmailDomains.join(", ") : "Any email"}</span>
+            <span>{c._count?.leagues ?? 0}</span>
+            <span><Pill>{c.isActive ? "ACTIVE" : "INACTIVE"}</Pill></span>
+            <span className="admin-actions">
+              <button onClick={() => toggleCollege(c.id, !c.isActive)}>
+                {c.isActive ? "Deactivate" : "Activate"}
+              </button>
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <div className="data-table admin-table" style={{ marginTop: 22 }}>
+        <div className="table-head">
+          <span>Campus League</span>
+          <span>Payment</span>
+          <span>Enrollments</span>
+          <span>Status</span>
+          <span>Actions</span>
+        </div>
+        {leagues.map((l) => (
+          <div className="table-row" key={l.id}>
+            <span>
+              <b>{l.name}</b>
+              <small>{l.college?.name} · {l.startAt.slice(0, 10)} → {l.endAt.slice(0, 10)}</small>
+            </span>
+            <span><Pill>{l.paymentStatus}</Pill></span>
+            <span>{l._count?.enrollments ?? 0} / {l.maxStudents}</span>
+            <span><Pill>{l.status}</Pill></span>
+            <span className="admin-actions" style={{ flexWrap: "wrap" }}>
+              {l.paymentStatus === "PENDING" && (
+                <button onClick={() => updateLeague(l.id, { paymentStatus: "CONFIRMED" })}>
+                  Confirm ₹{l.priceInr}
+                </button>
+              )}
+              {l.status === "DRAFT" && (
+                <button onClick={() => updateLeague(l.id, { status: "ACTIVE" })}>Activate</button>
+              )}
+              <Link to={`/campus/leagues/${l.id}/dashboard`}>Dashboard</Link>
+              <Link to={`/campus/leagues/${l.id}/report`}>Report</Link>
+            </span>
+          </div>
+        ))}
+      </div>
+
+      {toast.message && (
+        <div className="toast">
+          <Check /> {toast.message}
+        </div>
+      )}
+    </section>
   );
 }
 

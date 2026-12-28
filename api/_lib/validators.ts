@@ -118,3 +118,21 @@ export function escXml(v: string): string {
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
 }
+
+const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const EMAIL_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function isValidSlug(value: string): boolean {
+  const s = value.trim().toLowerCase();
+  return s.length >= 2 && s.length <= 80 && SLUG_RE.test(s);
+}
+
+export function normalizeSlug(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+export function normalizeEmailDomain(value: string): string | null {
+  const clean = value.trim().toLowerCase().replace(/^@+/, "");
+  if (!clean || !EMAIL_DOMAIN_RE.test(clean)) return null;
+  return clean;
+}

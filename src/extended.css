@@ -12,3 +12,359 @@
 .mobile-drawer{display:none}
 @media(max-width:960px){.pricing-grid{grid-template-columns:repeat(2,1fr)}.quest-grid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:800px){.mobile-drawer{display:grid;gap:6px;padding:16px 20px 22px;background:#fbfcfb;border-bottom:1px solid #e1e8e2;position:sticky;top:64px;z-index:29;box-shadow:0 12px 30px #10182815}html,body{overflow-x:clip}.mobile-drawer a{padding:10px 12px;border-radius:8px;font-size:14px;font-weight:600;color:#344054}.mobile-drawer a:hover{background:#edf4ef;color:#101828}.mobile-user-row{display:flex;align-items:center;gap:10px;padding:6px 8px 12px;border-bottom:1px solid #e8ece9;margin-bottom:4px}.mobile-user-row img{width:32px;height:32px;border-radius:50%;object-fit:cover}.mobile-user-row span{display:grid;font-size:13px}.mobile-user-row small{color:#667085;font-size:11px}.university-hero,.college-banner,.community-spotlight{align-items:flex-start;flex-direction:column;padding:23px}.u-score{justify-items:start}.sync-status{align-items:flex-start;flex-wrap:wrap}.sync-status span:not(.pulse){margin-left:0;width:100%}.repo-grid,.badge-grid,.quest-grid,.issue-grid,.bounty-grid,.bounty-form-row,.pricing-grid{grid-template-columns:1fr}.university-row{grid-template-columns:42px 1fr .7fr}.university-row>*:nth-child(3),.university-row>*:nth-child(5){display:none}.college-banner .button{margin-left:0}.college-banner h1{font-size:33px}}
+
+/* Campus Edition — Phase 2: Invitations & Student Join Flow */
+.campus-join-card {
+  width: min(540px, 94vw);
+  text-align: left;
+}
+.campus-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin: 12px 0 16px;
+}
+.campus-meta-grid > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f2f4f7;
+  color: #344054;
+  font-size: 13px;
+  font-weight: 500;
+}
+.campus-desc {
+  font-size: 14px;
+  color: #475467;
+  margin: 0 0 14px;
+}
+.campus-join-form {
+  display: grid;
+  gap: 14px;
+  margin-top: 10px;
+}
+.campus-signed-in {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid #eaecf0;
+  background: #fcfcfd;
+}
+.campus-signed-in img {
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+}
+.campus-signed-in span {
+  display: grid;
+}
+.campus-signed-in small {
+  color: #667085;
+}
+.campus-two-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.campus-two-fields label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #344054;
+}
+.campus-two-fields label small {
+  font-weight: 400;
+  color: #667085;
+}
+.campus-consent-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid #d0d5dd;
+  background: #f9fafb;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #344054;
+  cursor: pointer;
+}
+.campus-consent-box input[type="checkbox"] {
+  margin-top: 2px;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+.campus-alert.error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #fef3f2;
+  border: 1px solid #fecdca;
+  color: #b42318;
+  font-size: 13px;
+}
+.campus-selectors {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.campus-selectors label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #344054;
+}
+.campus-invite-form {
+  display: grid;
+  gap: 14px;
+}
+.campus-invite-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 12px;
+}
+.campus-invite-fields label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #344054;
+}
+@media (max-width: 720px) {
+  .campus-invites-table .table-head,
+  .campus-invites-table .table-row {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .campus-invites-table .table-head span:nth-child(n + 3),
+  .campus-invites-table .table-row span:nth-child(3) {
+    display: none;
+  }
+}
+
+/* Campus Edition — Phase 3: League Leaderboard & Weekly Participation Matrix */
+.campus-matrix-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid #eaecf0;
+  border-radius: 16px;
+  background: #ffffff;
+}
+.campus-matrix {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 640px;
+  font-size: 13px;
+}
+.campus-matrix th,
+.campus-matrix td {
+  padding: 12px 14px;
+  border-bottom: 1px solid #f2f4f7;
+  text-align: left;
+  vertical-align: middle;
+}
+.campus-matrix th {
+  font-size: 12px;
+  font-weight: 700;
+  color: #475467;
+  background: #f9fafb;
+}
+.campus-matrix td b,
+.campus-matrix td strong,
+.campus-matrix td small {
+  display: block;
+}
+.campus-matrix td small {
+  color: #667085;
+  font-size: 11px;
+}
+.campus-matrix .week-live {
+  display: block;
+  color: #1d9a6c;
+  font-weight: 600;
+  margin-top: 2px;
+}
+.campus-matrix td.cell-active {
+  background: #ecfdf3;
+  color: #067647;
+}
+.campus-matrix td.cell-inactive {
+  color: #98a2b3;
+}
+@media (max-width: 720px) {
+  .campus-board-table .table-head,
+  .campus-board-table .table-row {
+    grid-template-columns: 56px 1fr 78px;
+    gap: 8px;
+  }
+  .campus-board-table .table-head span:nth-child(3),
+  .campus-board-table .table-row span:nth-child(3),
+  .campus-board-table .table-head span:nth-child(5),
+  .campus-board-table .table-row span:nth-child(5) {
+    display: none;
+  }
+}
+
+/* Campus Edition — Phase 4: Sync Freshness, Report Banner & Printable PDF */
+.sync-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.sync-pill.sync-fresh {
+  background: #ecfdf3;
+  color: #067647;
+}
+.sync-pill.sync-stale {
+  background: #fffaeb;
+  color: #b54708;
+}
+.sync-pill.sync-never_synced {
+  background: #fef3f2;
+  color: #b42318;
+}
+.campus-report-banner {
+  min-height: 0;
+}
+.campus-print-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.campus-print-doc {
+  background: #ffffff;
+  border: 1px solid #eaecf0;
+  border-radius: 16px;
+  padding: 36px;
+  color: #101828;
+}
+.print-cover {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding-bottom: 20px;
+  border-bottom: 2px solid #101828;
+  margin-bottom: 24px;
+}
+.print-brand {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #1d9a6c;
+}
+.print-cover h1 {
+  margin: 6px 0 4px;
+  font-size: 28px;
+}
+.print-college {
+  margin: 0;
+  color: #475467;
+  font-size: 15px;
+  font-weight: 600;
+}
+.print-meta {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: #344054;
+  text-align: right;
+}
+.print-section {
+  margin-bottom: 28px;
+}
+.print-section h2 {
+  font-size: 16px;
+  margin: 0 0 12px;
+}
+.print-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px;
+}
+.print-kpi-grid > div {
+  padding: 12px 14px;
+  border: 1px solid #eaecf0;
+  border-radius: 10px;
+  background: #f9fafb;
+}
+.print-kpi-grid span {
+  display: block;
+  font-size: 11px;
+  color: #667085;
+}
+.print-kpi-grid strong {
+  font-size: 22px;
+  color: #101828;
+}
+.print-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.print-table th,
+.print-table td {
+  border-bottom: 1px solid #eaecf0;
+  padding: 8px 10px;
+  text-align: left;
+}
+.print-table th {
+  background: #f9fafb;
+  font-size: 12px;
+  font-weight: 700;
+  color: #475467;
+}
+.print-footer {
+  border-top: 1px solid #eaecf0;
+  padding-top: 16px;
+  margin-top: 24px;
+  color: #475467;
+  font-size: 12px;
+}
+.print-footer h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: #101828;
+}
+@media print {
+  .topbar,
+  .mobile-drawer,
+  .no-print,
+  .toast {
+    display: none !important;
+  }
+  body,
+  main {
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .campus-print-page {
+    padding: 0 !important;
+    max-width: none !important;
+  }
+  .campus-print-doc {
+    border: none !important;
+    padding: 12px !important;
+    border-radius: 0 !important;
+  }
+  .print-section {
+    break-inside: avoid;
+  }
+}
