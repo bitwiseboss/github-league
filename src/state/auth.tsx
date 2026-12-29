@@ -212,6 +212,209 @@ export type PlanRequestItem = {
   user?: { username: string } | null;
 };
 
+export type CampusCollege = {
+  id: string;
+  name: string;
+  slug: string;
+  city?: string | null;
+  allowedEmailDomains: string[];
+  isActive: boolean;
+  myRole?: "FACULTY" | "COLLEGE_ADMIN" | "GLOBAL_ADMIN";
+  _count?: { leagues: number; roles: number };
+};
+
+export type CampusLeagueSummary = {
+  id: string;
+  collegeId: string;
+  name: string;
+  slug: string;
+  description?: string | null;
+  packageName: string;
+  priceInr: number;
+  maxStudents: number;
+  startAt: string;
+  endAt: string;
+  status: "DRAFT" | "ACTIVE" | "COMPLETED" | "ARCHIVED";
+  paymentStatus: "PENDING" | "CONFIRMED" | "WAIVED" | "REFUNDED";
+  _count?: { enrollments: number; invites: number };
+};
+
+export type LeagueInviteItem = {
+  id: string;
+  leagueId: string;
+  code: string;
+  label?: string | null;
+  maxUses: number | null;
+  usesCount: number;
+  expiresAt: string | null;
+  isActive: boolean;
+  createdAt: string;
+  createdBy?: { id: string; username: string; displayName: string };
+  _count?: { enrollments: number };
+};
+
+export type InvitePreview = {
+  code: string;
+  label?: string | null;
+  expiresAt: string | null;
+  maxUses: number | null;
+  usesCount: number;
+  valid: boolean;
+  reason: string | null;
+  alreadyEnrolled: boolean;
+  league: {
+    id: string;
+    name: string;
+    slug: string;
+    description?: string | null;
+    packageName: string;
+    startAt: string;
+    endAt: string;
+    status: string;
+    maxStudents: number;
+    seatsUsed: number;
+  };
+  college: {
+    name: string;
+    slug: string;
+    city?: string | null;
+    allowedEmailDomains: string[];
+  };
+};
+
+export type CampusWeekTrend = {
+  weekNumber: number;
+  label: string;
+  startAt: string;
+  endAt: string;
+  isPartial: boolean;
+  isInProgress: boolean;
+  isComplete: boolean;
+  isFuture: boolean;
+  activeStudents: number;
+  inactiveStudents: number;
+  totalContributions: number;
+  totalPoints: number;
+};
+
+export type CampusStudentWeekStat = {
+  weekNumber: number;
+  label: string;
+  points: number;
+  contributions: number;
+  active: boolean;
+  isInProgress: boolean;
+  isPartial: boolean;
+};
+
+export type CampusLeaderboardEntry = {
+  rank: number;
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string;
+  leaguePoints: number;
+  eligibleContributions: number;
+  mergedPrs: number;
+  openPrs: number;
+  issues: number;
+  reviews: number;
+  participationStatus: "ACTIVE" | "INACTIVE";
+  weekly?: CampusStudentWeekStat[];
+  lastSyncedAt?: string | null;
+  syncFreshness?: "FRESH" | "STALE" | "NEVER_SYNCED";
+};
+
+export type CampusLeagueInfo = {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  startAt: string;
+  endAt: string;
+  college: { id: string; name: string; slug: string; city?: string | null };
+};
+
+export type CampusLeagueSummaryStats = {
+  totalEnrolled: number;
+  activeStudents: number;
+  inactiveStudents: number;
+  totalPoints: number;
+  totalContributions: number;
+  mergedPrs: number;
+  activeWeekNumber: number | null;
+  daysRemaining: number;
+};
+
+export type CampusLeaderboardResponse = {
+  league: CampusLeagueInfo;
+  viewerRole: string;
+  selectedWeek: number | null;
+  weeks: CampusWeekTrend[];
+  summary: CampusLeagueSummaryStats;
+  entries: CampusLeaderboardEntry[];
+};
+
+export type CampusParticipationResponse = {
+  league: CampusLeagueInfo;
+  myRole: string;
+  isFinalized?: boolean;
+  finalizedAt?: string | null;
+  summary: CampusLeagueSummaryStats;
+  weeklyTrends: CampusWeekTrend[];
+  students: CampusLeaderboardEntry[];
+};
+
+export type CampusReportStudentRow = {
+  rank: number;
+  userId: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string;
+  leaguePoints: number;
+  eligibleContributions: number;
+  mergedPrs: number;
+  openPrs: number;
+  issues: number;
+  reviews: number;
+  participationStatus: "ACTIVE" | "INACTIVE";
+  weeklyPoints: Array<{ weekNumber: number; label: string; points: number; contributions: number }>;
+  lastSyncedAt: string | null;
+  syncFreshness: "FRESH" | "STALE" | "NEVER_SYNCED";
+};
+
+export type CampusReportResponse = {
+  isFinalized: boolean;
+  finalizedAt: string | null;
+  finalizedBy: { id: string; username: string; displayName: string } | null;
+  generatedAt: string;
+  league: CampusLeagueInfo & { packageName: string };
+  summary: {
+    totalEnrolled: number;
+    activeStudents: number;
+    inactiveStudents: number;
+    participationPct: number;
+    totalPoints: number;
+    totalContributions: number;
+    mergedPrs: number;
+    freshSyncedCount: number;
+    staleSyncedCount: number;
+    neverSyncedCount: number;
+    daysRemaining: number;
+  };
+  weeklyTrends: CampusWeekTrend[];
+  standings: CampusReportStudentRow[];
+  methodologyNote: string;
+};
+
+export type CampusStudentDashboardResponse = {
+  league: CampusLeagueInfo;
+  daysRemaining: number;
+  totalEnrolled: number;
+  weeks: CampusWeekTrend[];
+  student: CampusLeaderboardEntry;
+};
+
 export function safeHref(url?: string | null): string {
   if (!url) return "#";
   try {
@@ -511,11 +714,176 @@ export const api = {
   adminDeleteCommunity: async (id: string) => {
     await http.delete(`/communities/${id}`);
   },
+  campusMyColleges: async (): Promise<CampusCollege[]> => {
+    const res = await http.get("/campus/my-colleges");
+    return res.data.data || [];
+  },
+  campusCollegeLeagues: async (collegeId: string): Promise<CampusLeagueSummary[]> => {
+    const res = await http.get(`/campus/colleges/${collegeId}/leagues`);
+    return res.data.data || [];
+  },
+  campusLeagueInvites: async (leagueId: string): Promise<LeagueInviteItem[]> => {
+    const res = await http.get(`/campus/leagues/${leagueId}/invites`);
+    return res.data.data || [];
+  },
+  campusCreateInvite: async (
+    leagueId: string,
+    payload: { label?: string; maxUses?: number | null; expiresAt?: string | null },
+  ): Promise<LeagueInviteItem> => {
+    const res = await http.post(`/campus/leagues/${leagueId}/invites`, payload);
+    return res.data.data;
+  },
+  campusRevokeInvite: async (leagueId: string, inviteId: string): Promise<LeagueInviteItem> => {
+    const res = await http.patch(`/campus/leagues/${leagueId}/invites/${inviteId}/revoke`);
+    return res.data.data;
+  },
+  campusPreviewInvite: async (code: string): Promise<InvitePreview> => {
+    const res = await http.get(`/campus/invites/${encodeURIComponent(code)}`);
+    return res.data.data;
+  },
+  campusJoinInvite: async (
+    code: string,
+    payload: { rollNumber?: string; department?: string; consentShareWithFaculty: true },
+  ) => {
+    const res = await http.post(`/campus/invites/${encodeURIComponent(code)}/join`, payload);
+    return res.data.data;
+  },
+  campusLeagueLeaderboard: async (
+    leagueId: string,
+    week?: number | null,
+  ): Promise<CampusLeaderboardResponse> => {
+    const res = await http.get(`/campus/leagues/${leagueId}/leaderboard`, {
+      params: week ? { week } : undefined,
+    });
+    return res.data.data;
+  },
+  campusLeagueParticipation: async (leagueId: string): Promise<CampusParticipationResponse> => {
+    const res = await http.get(`/campus/leagues/${leagueId}/participation`);
+    return res.data.data;
+  },
+  campusLeagueMe: async (leagueId: string): Promise<CampusStudentDashboardResponse> => {
+    const res = await http.get(`/campus/leagues/${leagueId}/me`);
+    return res.data.data;
+  },
+  campusLeagueReport: async (leagueId: string): Promise<CampusReportResponse> => {
+    const res = await http.get(`/campus/leagues/${leagueId}/report`);
+    return res.data.data;
+  },
+  campusFinalizeLeague: async (
+    leagueId: string,
+    confirmEarlyFinalize = false,
+  ): Promise<CampusReportResponse> => {
+    const res = await http.post(`/campus/leagues/${leagueId}/finalize`, {
+      confirmEarlyFinalize,
+    });
+    return res.data.data;
+  },
+  campusReportCsvUrl: (leagueId: string) => `/api/campus/leagues/${leagueId}/report.csv`,
+  campusMyEnrollments: async (): Promise<
+    Array<{
+      id: string;
+      enrolledAt: string;
+      consentShareWithFaculty: boolean;
+      league: CampusLeagueInfo;
+    }>
+  > => {
+    const res = await http.get("/campus/my-enrollments");
+    return res.data.data || [];
+  },
+  campusCollegeRoles: async (
+    collegeId: string,
+  ): Promise<
+    Array<{
+      id: string;
+      role: "FACULTY" | "COLLEGE_ADMIN";
+      user: { id: string; username: string; displayName: string; avatarUrl: string };
+    }>
+  > => {
+    const res = await http.get(`/campus/colleges/${collegeId}/roles`);
+    return res.data.data || [];
+  },
+  campusAssignFaculty: async (collegeId: string, username: string) => {
+    const res = await http.post(`/campus/colleges/${collegeId}/roles`, {
+      username,
+      role: "FACULTY",
+    });
+    return res.data.data;
+  },
+  campusRemoveFaculty: async (collegeId: string, roleId: string) => {
+    await http.delete(`/campus/colleges/${collegeId}/roles/${roleId}`);
+  },
+  adminCampusOverview: async () => {
+    const res = await http.get("/admin/campus/overview");
+    return res.data.data;
+  },
+  adminCampusColleges: async (): Promise<CampusCollege[]> => {
+    const res = await http.get("/admin/campus/colleges");
+    return res.data.data || [];
+  },
+  adminCampusCreateCollege: async (payload: {
+    name: string;
+    slug: string;
+    city?: string;
+    allowedEmailDomains?: string[];
+  }): Promise<CampusCollege> => {
+    const res = await http.post("/admin/campus/colleges", payload);
+    return res.data.data;
+  },
+  adminCampusUpdateCollege: async (
+    collegeId: string,
+    payload: { isActive?: boolean; allowedEmailDomains?: string[]; name?: string; city?: string | null },
+  ): Promise<CampusCollege> => {
+    const res = await http.patch(`/admin/campus/colleges/${collegeId}`, payload);
+    return res.data.data;
+  },
+  adminCampusLeagues: async (): Promise<
+    Array<CampusLeagueSummary & { college?: { id: string; name: string; slug: string } }>
+  > => {
+    const res = await http.get("/admin/campus/leagues");
+    return res.data.data || [];
+  },
+  adminCampusCreateLeague: async (
+    collegeId: string,
+    payload: {
+      name: string;
+      slug: string;
+      startAt: string;
+      maxStudents?: number;
+      priceInr?: number;
+      paymentStatus?: "PENDING" | "CONFIRMED" | "WAIVED";
+      status?: "DRAFT" | "ACTIVE";
+    },
+  ) => {
+    const res = await http.post(`/admin/campus/colleges/${collegeId}/leagues`, payload);
+    return res.data.data;
+  },
+  adminCampusUpdateLeague: async (
+    leagueId: string,
+    payload: {
+      status?: "DRAFT" | "ACTIVE" | "COMPLETED" | "ARCHIVED";
+      paymentStatus?: "PENDING" | "CONFIRMED" | "WAIVED" | "REFUNDED";
+      paymentNote?: string;
+    },
+  ) => {
+    const res = await http.patch(`/admin/campus/leagues/${leagueId}`, payload);
+    return res.data.data;
+  },
+  adminCampusAssignRole: async (
+    collegeId: string,
+    payload: { username: string; role: "FACULTY" | "COLLEGE_ADMIN" },
+  ) => {
+    const res = await http.post(`/admin/campus/colleges/${collegeId}/roles`, payload);
+    return res.data.data;
+  },
   logout: async () => {
     await http.post("/auth/logout");
   },
-  startGithubLogin: () => {
-    window.location.href = "/api/auth/github";
+  startGithubLogin: (returnTo?: string) => {
+    const safeReturn =
+      returnTo && /^\/join\/[A-Za-z0-9_-]{6,64}$/.test(returnTo)
+        ? `?returnTo=${encodeURIComponent(returnTo)}`
+        : "";
+    window.location.href = `/api/auth/github${safeReturn}`;
   },
 };
 

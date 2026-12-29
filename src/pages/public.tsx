@@ -293,18 +293,24 @@ export function Callback() {
   const { login } = useAuth();
   const params = new URLSearchParams(window.location.search);
   const initialError = params.get("error");
+  const rawNext = params.get("next") || "";
+  const safeNext = /^\/join\/[A-Za-z0-9_-]{6,64}$/.test(rawNext) ? rawNext : null;
   const [errorMsg, setErrorMsg] = useState(initialError || "");
 
   React.useEffect(() => {
     if (initialError) return;
     login()
       .then((user) => {
+        if (safeNext) {
+          nav(safeNext, { replace: true });
+          return;
+        }
         nav(user.communityId ? "/dashboard" : "/onboarding", { replace: true });
       })
       .catch(() => {
         setErrorMsg("We couldn’t verify your GitHub session. Please try again.");
       });
-  }, [initialError, login, nav]);
+  }, [initialError, login, nav, safeNext]);
 
   return (
     <section className="auth-page">

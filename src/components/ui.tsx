@@ -83,6 +83,7 @@ function Header() {
                   <Link to="/bounties">Bounties</Link>
                   <Link to="/talent">Talent Pool</Link>
                   <Link to="/repositories">GitHub repos</Link>
+                  <Link to="/campus">Campus Leagues</Link>
                   <Link to="/universities">Communities</Link>
                   <Link to="/achievements">Achievements</Link>
                   <Link to="/pricing">Plans &amp; Pro</Link>

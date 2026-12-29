@@ -19,6 +19,7 @@ import {
   SettingsPage,
 } from "./pages/member";
 import {
+  AdminCampusPage,
   AdminOverview,
   AdminShell,
   Communities,
@@ -29,6 +30,14 @@ import {
 import { Achievements, CollegeRankings, Members, Repositories, Universities, UniversityProfile } from "./pages/league";
 import { Community } from "./pages/community";
 import { BountiesPage, DiscoverPage, PricingPage, TalentPage } from "./pages/ecosystem";
+import {
+  CampusFacultyDashboard,
+  CampusHubPage,
+  CampusInvitesPage,
+  CampusPrintableReport,
+  CampusStudentDashboard,
+  JoinLeaguePage,
+} from "./pages/campus";
 
 function NotFound() {
   return (
@@ -60,7 +69,14 @@ function App() {
         <Route path="/pricing" element={<PricingPage />} />
         <Route path="/leaderboard" element={<Leaderboard />} />
         <Route path="/u/:username" element={<Profile />} />
+        <Route path="/join/:code" element={<JoinLeaguePage />} />
         <Route element={<Protected />}>
+          <Route path="/campus" element={<CampusHubPage />} />
+          <Route path="/campus/invites" element={<CampusInvitesPage />} />
+          <Route path="/campus/leagues/:leagueId/invites" element={<CampusInvitesPage />} />
+          <Route path="/campus/leagues/:leagueId/dashboard" element={<CampusFacultyDashboard />} />
+          <Route path="/campus/leagues/:leagueId/report" element={<CampusPrintableReport />} />
+          <Route path="/campus/leagues/:leagueId/me" element={<CampusStudentDashboard />} />
           <Route path="/onboarding" element={<Onboarding />} />
           <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/universities" element={<Universities />} />
@@ -79,6 +95,7 @@ function App() {
       <Route element={<Protected admin />}>
         <Route element={<AdminShell />}>
           <Route path="/admin" element={<AdminOverview />} />
+          <Route path="/admin/campus" element={<AdminCampusPage />} />
           <Route path="/admin/communities" element={<Communities />} />
           <Route path="/admin/users" element={<UsersPage />} />
           <Route path="/admin/scoring" element={<Scoring />} />
